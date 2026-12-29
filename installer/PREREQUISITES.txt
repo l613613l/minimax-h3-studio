@@ -1,0 +1,12 @@
+MiniMax-H3 Studio 安装前提示
+
+本安装包包含：MiniMax-H3 Studio 主程序、知识库（动作/神态/舞蹈/运镜/人体结构）、横幅与图标、使用文档和通用示例。
+
+本安装包不包含：
+1. tela（MiniMax-H3 的本地推理引擎）——请按 https://github.com/sfumato-ai/tela 官方文档安装（开发测试版本 v0.5.26+）。
+2. MiniMax-H3 模型权重（约 50GB，INT8 预设）——请按 tela 官方配方下载；不要在安装包内查找模型。
+3. ffmpeg——可安装到 PATH，Studio 也会自动搜索 WinGet 的 ffmpeg 目录。
+
+系统要求：Windows 10/11 x64；建议 NVIDIA 显卡（8GB 级显存可用「省显存 6GB / 极省显存 4GB」策略分段生成长视频）。
+
+安装完成后：先启动一次 Studio 检查「检查环境」，再按文档安装/确认 tela 与模型；推荐先试 5.2 秒小段，再用「长视频分段」体验低显存长视频。

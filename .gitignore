@@ -1,9 +1,10 @@
-﻿__pycache__/
+__pycache__/
 *.pyc
 *.bak*
 outputs/
 guide/
 build/
+dist_installer/
 *.log
 _*.png
 ~$*

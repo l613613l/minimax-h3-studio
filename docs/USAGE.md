@@ -11,6 +11,16 @@
 
 ## 2. 启动 Studio
 
+### 懒人安装包（推荐）
+
+1. 从仓库 [Releases](https://github.com/l613613l/minimax-h3-studio/releases/latest) 下载 `MiniMaxH3Studio-Setup-1.0.0.exe` 并双击安装（默认按当前用户安装，无需管理员权限）。
+2. 安装完成后桌面与开始菜单会出现 **MiniMax-H3 Studio** 快捷方式，并可在「设置 → 应用」中卸载。
+3. **安装包内包含**：Studio 主程序、知识库、横幅/图标、文档和通用示例片。**不包含**：`tela`、MiniMax-H3 模型权重、`ffmpeg`（模型约 50GB，请按下方第 1 节单独准备）。
+4. 装好依赖后启动 Studio，点界面右下角「检查环境」确认 `tela` 与模型就绪。
+5. 长视频与低显存：优先使用「长视频分段（自动合并）」，并在「显存策略」选「省显存 6 GB / 极省显存 4 GB」；先以单段 5.2 秒确认画质，再逐步增加总时长。
+
+### 直接运行（便携版）
+
 - 直接运行根目录 `MiniMax-H3 Studio.exe`（确保 `library`、`assets` 与 exe 在同一目录）。
 - 或源码运行：
   ```powershell
