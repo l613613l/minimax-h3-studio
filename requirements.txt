@@ -1,0 +1,3 @@
+﻿# 运行时依赖：Python 3.10+（Windows，tkinter 随 Python 安装）
+# Pillow 可选，用于窗口图标的缩放与格式支持；未安装时程序会退回内置图标路径。
+Pillow>=10.0
