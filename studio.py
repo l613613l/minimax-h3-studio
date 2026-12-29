@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """MiniMax-H3 本地视频 / 图片生成工作室（深色界面，字体随窗口缩放）"""
 import base64
 import glob
@@ -1039,6 +1039,12 @@ class App:
                        font=self._font("small"), bg=CARD, fg=TEXT, selectcolor=FIELD,
                        activebackground=CARD, activeforeground=TEXT,
                        highlightthickness=0, bd=0).pack(side="left", padx=(int(6 * ds), 0))
+        tk.Label(row_long, text="首帧冻结", font=self._font("small"), bg=CARD, fg=MUTED).pack(
+            side="left", padx=(int(8 * ds), 0))
+        self.hold_frames_var = tk.StringVar(value="8 帧")
+        self._combo(row_long, self.hold_frames_var,
+                    ["关", "4 帧", "8 帧", "12 帧", "17 帧", "22 帧"], 5).pack(
+            side="left", padx=(int(4 * ds), 0))
 
         row2 = tk.Frame(qcard, bg=CARD)
         row2.pack(fill="x", padx=int(14 * ds), pady=(int(10 * ds), int(12 * ds)))
@@ -3988,6 +3994,15 @@ class App:
             else:
                 seg_prompts = [full_prompt] * nseg
                 cut_flags = [False] * nseg
+            hold_frames = 0
+            try:
+                hv = self.hold_frames_var.get().strip()
+                hold_frames = 0 if hv in ("关", "") else int(hv.split()[0])
+            except Exception:
+                hold_frames = 0
+            if hold_frames > 0:
+                self.log("首帧冻结：续接段开头先保留上一段尾帧 %d 帧（约 %.2f 秒），之后再按提示词开始变化" %
+                         (hold_frames, hold_frames / 24.0))
             self.status_var.set("分段渲染中…")
             self.btn_gen.configure(state="disabled")
             self.btn_stop.configure(state="normal")
@@ -3997,7 +4012,7 @@ class App:
             threading.Thread(target=self._run_long_split, args=(
                 seg_plan, first_frame, last_frame, outfile, size, audio_arg, seed,
                 is_image, audio, voices, prof, workdir, ff, sing_dur,
-                seg_prompts, smart_long, native_long, cut_flags), daemon=True).start()
+                seg_prompts, smart_long, native_long, cut_flags, hold_frames), daemon=True).start()
             return
 
         cmd = self._build_render_cmd(frames, first_frame, last_frame, outfile, pf, size,
@@ -4145,9 +4160,35 @@ class App:
         return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                               creationflags=CREATE_NO_WINDOW)
 
+    def _apply_hold_frames(self, ff, seg_path, prev_png, hold_k, fr, out_path, native=False):
+        """首帧冻结：续接段开头保留 K 帧上一段尾帧，然后才按提示词变化。
+        保持该段总帧数 fr 不变（用冻结帧替换段尾 K 帧）。
+        - 首帧接龙模式（平滑拼接会丢弃每段首帧）：[g0] + [prev]*K + g1..g(fr-1-K)
+        - 原生续写模式（xfade 不丢首帧）：[prev]*K + g0..g(fr-1-K)
+        段内音轨（若有）原样保留，时长不变。"""
+        if hold_k <= 0 or fr <= 4:
+            return None
+        k = min(int(hold_k), fr - 4)
+        if native:
+            fg = ("[1:v]trim=end_frame=%d,setpts=PTS-STARTPTS[b];"
+                  "[0:v]trim=start_frame=0:end_frame=%d,setpts=PTS-STARTPTS[c];"
+                  "[b][c]concat=n=2:v=1:a=0[v]") % (k, fr - k)
+        else:
+            fg = ("[0:v]trim=start_frame=0:end_frame=1,setpts=PTS-STARTPTS[a];"
+                  "[1:v]trim=end_frame=%d,setpts=PTS-STARTPTS[b];"
+                  "[0:v]trim=start_frame=1:end_frame=%d,setpts=PTS-STARTPTS[c];"
+                  "[a][b][c]concat=n=3:v=1:a=0[v]") % (k, fr - k)
+        cmd = [ff, "-y", "-v", "error", "-i", seg_path,
+               "-loop", "1", "-framerate", "24", "-i", prev_png,
+               "-filter_complex", fg, "-map", "[v]", "-map", "0:a?",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+               "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", out_path]
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              creationflags=CREATE_NO_WINDOW)
+
     def _run_long_split(self, seg_plan, first_frame, last_frame, outfile, size,
                         audio_arg, seed, is_image, audio, voices, prof, workdir, ff, sing_dur,
-                        seg_prompts, smart_long, native_long=False, cut_flags=None):
+                        seg_prompts, smart_long, native_long=False, cut_flags=None, hold_frames=0):
         n = len(seg_plan)
         cut_flags = list(cut_flags or [])
         rc_final = 0
@@ -4305,6 +4346,23 @@ class App:
                     rc_final = rc if rc != 0 else 1
                     self._ui_log("✗ 第 %d/%d 段生成失败（exit %s）" % (i + 1, n, rc))
                     break
+                if i > 0 and not cut_here and int(hold_frames or 0) > 0:
+                    prev_last_png = os.path.join(workdir, "last_%02d.png" % i)
+                    if os.path.exists(prev_last_png):
+                        seg_hold = os.path.join(workdir, "seg_%02d_hold.mp4" % (i + 1))
+                        cp_hold = self._apply_hold_frames(
+                            ff, seg_out, prev_last_png, int(hold_frames), fr, seg_hold,
+                            native=bool(use_extend))
+                        if (cp_hold is not None and cp_hold.returncode == 0
+                                and os.path.exists(seg_hold) and os.path.getsize(seg_hold) > 0):
+                            seg_out = seg_hold
+                            self._ui_log("  ✓ 首帧冻结：段首保留上一段尾帧 %d 帧（%.2f 秒），按提示词的变化延后开始（总时长不变）" %
+                                         (int(hold_frames), int(hold_frames) / 24.0))
+                        else:
+                            errh = cp_hold.stderr.decode("utf-8", "ignore")[:200] if cp_hold is not None else "skip"
+                            self._ui_log("  [警告] 首帧冻结处理失败，保留原段: " + errh)
+                    else:
+                        self._ui_log("  [警告] 未找到上一段尾帧，跳过首帧冻结")
                 seg_paths.append(seg_out)
                 cum += fr
                 if i < n - 1:
