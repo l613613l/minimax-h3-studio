@@ -146,7 +146,7 @@ pyinstaller --clean --noconfirm "MiniMax-H3 Studio.spec"
 - **长视频续写**：智能续写会在分段间加 `CONTINUITY` 规则并可选调用本地 VLM 描述上一段尾帧；原生续写用 `--extend` 复用上一段最后若干帧（需 `audio=none`）。新机位/硬切可在段首加 `[新镜头]` 标记。
 - **主体点名册**：提示词级约束，能降低重复主体概率但非绝对硬约束；建议配合清晰分镜、参考图与新镜头标记使用。
 - **H3 的局限**：视频扩散模型没有精确的数值控制器；部分大幅度运镜或严格机位描述可能被弱化。分段、首尾帧、原生 extend、结构化提示词与知识库能提升稳定性。
-- **签名**：exe 使用 `CN=MiniMax-H3 Studio (Local)` 自签名证书，仅用于减少本机提示；新机器默认不信任该证书，可按需从源码运行。
+- **签名**：exe 使用 `CN=MiniMax-H3 Studio (Local)` 自签名证书（EKU=代码签名），仅用于减少本机提示；新机器默认不信任该证书，因此可能出现“未知发布者”或 SmartScreen 提示。若信任本项目，可在解压/安装目录运行 `assets\trust-studio-cert.cmd`（仅把该证书加入**当前用户**的 Root 与 TrustedPublisher，不需管理员权限），或运行 `certutil -user -addstore Root assets\studio-signing.cer` 与 `certutil -user -addstore TrustedPublisher assets\studio-signing.cer`。这只是本机临时信任方案；**公开可信签名**（让所有用户免警告）需要受信任 CA 签发的代码签名证书，本项目尚未配置。
 
 ## 致谢与来源
 

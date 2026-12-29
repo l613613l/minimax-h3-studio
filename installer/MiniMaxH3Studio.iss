@@ -59,6 +59,7 @@ Source: "..\assets\app.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\banner_prompt.txt"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\signing-thumbprint.txt"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\studio-signing.cer"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "..\assets\trust-studio-cert.cmd"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\library\knowledge\*"; DestDir: "{app}\library\knowledge"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\samples\maple_leaf_demo.mp4"; DestDir: "{app}\samples"; Flags: ignoreversion
 
