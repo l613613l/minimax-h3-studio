@@ -1,21 +1,30 @@
-﻿MiniMax-H3 Studio 知识库（动作 / 神态 / 舞蹈 / 人体结构）
+MiniMax-H3 Studio 知识库（动作 / 神态 / 舞蹈 / 运镜 / 方向 / 人体结构 / 审美）
 ==================================================
 这里不是给模型重新训练权重，而是“提示词检索增强”：
-1. 你在主界面提示词里写动作或神态关键词，例如“角色A后空翻”“角色B大笑”“忧郁地独舞”；
-2. 生成时 compose_prompt() 会自动在 actions.json / expressions.json / dances.json / anatomy.json 里按 name/aliases 匹配，
+1. 你在主界面提示词里写动作或神态关键词，例如“抬手致意”“扶额叹气”“忧郁地独舞”；
+2. 生成时 compose_prompt() 会自动在 actions.json / expressions.json / dances.json / camera.json / directions.json / anatomy.json / aesthetics.json 里按 name/aliases 匹配，
    把命中的 detail 细化描写追加到提示词里（提示词框里看不到，但真正提交给 H3 的 prompt 里有）；
+   其中 aesthetics.json 的「通用审美通则」始终自动加载（无需写专业术语），其余审美条目按关键词最多追加 2 条，避免普通用户被术语和长提示词困扰；
 3. 只要命中了动作库或舞蹈库，Studio 还会自动追加 anatomy.json 的「全身动力链通则」（auto_with_actions=true），
-   让模型按人体动力链、重心与支撑、对侧手脚配合来理解动作牵连性；
+   让模型按人体动力链、重心与支撑、对侧手脚配合来理解动作牵连性；命中舞蹈关键词时还会追加「舞蹈连贯性通则」；
 4. 每条可以配 images/ 目录里的图片，在“知识库…”窗口里选中后可“设为参考图”，
    会按当前引用顺序自动绑定 <Picture N>（谨慎：参考图过多可能增加身份/服装漂移）。
-   人体结构示意图 anatomy_body_chain.png 只建议查看，不要把它当作角色参考图（否则可能把示意图画进画面）。
+   人体结构示意图 anatomy_body_chain.png 与关节图 anatomy_joints.png 只建议查看，不要把它当作角色参考图（否则可能把示意图画进画面）。
 
 文件：
-  actions.json       动作库，每条包含 name / aliases / detail / duration_hint / images
-  expressions.json   神态库，字段同上
-  dances.json        舞蹈库，字段同上
-  anatomy.json       人体结构 / 动力学库（9 条），其中「全身动力链通则」带 auto_with_actions: true
+  actions.json       动作库（112 条；通用化：普通动作使用“主体/衣物/地面/随身物品”等中性描述，不再绑定雪夜/礼帽/拐杖等特定装扮；雪景、拄拐、穿外套等条目只在对应关键词出现时触发），每条包含 name / aliases / detail / duration_hint / images
+  expressions.json   神态库（61 条），字段同上
+  dances.json        舞蹈库（17 条），字段同上
+  camera.json        运镜库（32 条），字段同上
+  directions.json    方向库（24 条：轴线、横移、走向/背向、视线匹配、构图站位、空间锚点、视差与遮挡、尺度参照、阴影一致等）
+  anatomy.json       人体结构 / 动力学库（21 条），其中「全身动力链通则」带 auto_with_actions: true
+  aesthetics.json    审美库（12 条；「通用审美通则」带 auto_always: true，始终自动加载；其余按人像/夜景/风景/建筑/古风/动漫/电影感/美食产品/动作舞蹈等关键词匹配，最多 2 条）
   images/            知识库配图（anatomy_body_chain.png 为人体动力链速查图）
+
+场景方向自动推理（主界面「场景方向推理」复选框，默认开）：
+  根据提示词与每段尾帧 VLM 描述，自动推断场景、道具、光线、机位/景别、朝向、移动方向、左右布局与构图线索；
+  追加 SCENE & DIRECTION MEMORY 到每段提示词，续写时约束 180° 轴线、不镜像/不换边/不瞬移，保持场景与方向记忆。
+  新镜头（[新镜头]）时只要求同地点、同左右布局、同光线方向，不强制延续上一镜头的机位与朝向。
 
 添加方式：
   主界面点【知识库…】→ 选类别 → 【新增】→ 填名称、别名（逗号分隔）、细化描写 →

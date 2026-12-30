@@ -8,3 +8,5 @@ dist_installer/
 *.log
 _*.png
 ~$*
+
+dist/

@@ -115,17 +115,17 @@ CHAR_NONE = "（不使用角色预设）"
 UI_FONT = "Microsoft YaHei UI"
 UI_FONT_MONO = "Consolas"
 
-BG = "#0b1220"
-CARD = "#131c2e"
-CARD2 = "#1c2942"
-FIELD = "#0f1729"
-BORDER = "#26365a"
-TEXT = "#e8eefc"
-MUTED = "#8ea4cc"
-ACCENT = "#4f9bff"
-ACCENT_HOVER = "#6cb0ff"
-DANGER = "#ff6b6b"
-OK = "#4ade80"
+BG = "#17111a"
+CARD = "#241b26"
+CARD2 = "#332638"
+FIELD = "#1c141f"
+BORDER = "#4d3952"
+TEXT = "#f7efe4"
+MUTED = "#c6b3ad"
+ACCENT = "#f0a45c"
+ACCENT_HOVER = "#ffc07c"
+DANGER = "#ff7c8e"
+OK = "#8fd6a4"
 
 MODEL_NEEDS = [
     ("DiT", r"diffusion_models\minimax_h3_ref2va_pruned_int8_convrot.safetensors", 20970379616),
@@ -151,7 +151,9 @@ VOICE_EXTS = (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac")
 # 知识库（动作 / 神态 / 舞蹈 / 人体结构）：提示词检索增强，不是模型权重训练
 KB_DIR = os.path.join(LIB_DIR, "knowledge")
 KB_IMAGES = os.path.join(KB_DIR, "images")
-KB_CATS = [("动作库", "actions"), ("神态库", "expressions"), ("舞蹈库", "dances"), ("运镜库", "camera"), ("人体结构", "anatomy")]
+KB_CATS = [("动作库", "actions"), ("神态库", "expressions"), ("舞蹈库", "dances"),
+           ("运镜库", "camera"), ("方向库", "directions"), ("人体结构", "anatomy"),
+           ("审美库", "aesthetics")]
 
 
 def kb_load(cat):
@@ -197,14 +199,18 @@ def kb_find_hits(text):
     return hits
 
 
-def kb_apply(text):
+def kb_apply(text, include_core=True):
     """返回 (追加了命中条目细化描写的新文本, 命中列表)。"""
-    hits = kb_find_hits(text)
-    if not hits:
+    hits = kb_find_hits(text) if text else []
+    aes_items = kb_load("aesthetics")
+    auto_core = [it for it in aes_items if it.get("auto_always")] if include_core else []
+    if not hits and not auto_core:
         return text, []
     seen = set()
     extra = []
     for _cat, it, _m in hits:
+        if _cat == "aesthetics":
+            continue  # 审美库单独处理：通用通则必带，关键词条目限制数量，避免堆砌
         nm = str(it.get("name") or "")
         if nm in seen:
             continue
@@ -235,9 +241,214 @@ def kb_apply(text):
         if "__dance_flow__" not in seen:
             seen.add("__dance_flow__")
             extra.append(flow)
+    # 审美库自动加载：通用审美通则始终追加；命中关键词的审美条目最多追加 2 条（普通人无需写专业术语）
+    aes_hits = [it for c, it, _m in hits if c == "aesthetics" and not it.get("auto_always")]
+    aes_selected = []
+    aes_cond_count = 0
+    for it in auto_core + aes_hits:
+        nm = str(it.get("name") or "")
+        if nm in seen:
+            continue
+        if not it.get("auto_always"):
+            if aes_cond_count >= 2:
+                continue
+            aes_cond_count += 1
+        seen.add(nm)
+        detail = str(it.get("detail") or "").strip()
+        if detail and detail not in text:
+            aes_selected.append(it)
+            extra.append(detail)
+    # 让界面“知识库已命中”只显示实际追加的审美条目和自动加载的审美通则
+    selected_aes_names = {str(it.get("name") or "") for it in aes_selected}
+    out_hits = [h for h in hits if h[0] != "aesthetics" or str(h[1].get("name") or "") in selected_aes_names]
+    for it in auto_core:
+        if not any(c == "aesthetics" and i is it for c, i, _m in out_hits):
+            out_hits.append(("aesthetics", it, "auto"))
     if not extra:
-        return text, hits
-    return (text + "\n" + "\n".join(extra)).strip(), hits
+        return text, out_hits
+    return (text + "\n" + "\n".join(extra)).strip(), out_hits
+
+
+# ---------- 场景与方向自动推理（场景记忆 / 屏幕方向 / 180°轴线 / 运镜意图） ----------
+_SCENE_PATTERNS = [
+    (r"雪夜|大雪纷飞(?:的)?(?:夜|夜晚)?|snowy night|snow at night", "snowy night"),
+    (r"大雪|飘雪|下雪|雪花|落雪|大雪纷飞|falling snow|snowflakes|snowfall", "falling snow"),
+    (r"雪地|积雪|白雪覆盖|被雪覆盖|snow[- ]covered|snowy ground|snowbank", "snow-covered ground"),
+    (r"无人(?:的)?(?:长街|街道|大街)|空无一人|empty (?:snowy )?(?:street|road)|deserted (?:street|road)", "an empty deserted street"),
+    (r"长街|大街|街道|street|road", "a street"),
+    (r"小巷|巷子|alley", "an alley"),
+    (r"房屋|房子|住宅|楼房|houses?|buildings?", "houses and buildings"),
+    (r"路灯|街灯|street ?lamps?|streetlights?", "street lamps"),
+    (r"树枝|枯树|树木|林荫|trees?|branches", "trees"),
+    (r"围栏|栅栏|栏杆|fence|railing", "railings"),
+    (r"台阶|阶梯|steps|stairs", "steps"),
+    (r"汽车|车辆|cars?|vehicles?", "parked cars"),
+    (r"长椅|bench", "a bench"),
+    (r"室内|房间|客厅|卧室|room|indoor|inside", "an indoor room"),
+    (r"宫殿|大殿|palace|grand hall", "a grand palace hall"),
+    (r"森林|树林|forest|woods", "a forest"),
+    (r"海边|海滩|海岸|beach|seaside|seashore", "the seaside"),
+    (r"沙漠|desert", "a desert"),
+    (r"城市|city|urban", "the city"),
+    (r"山谷|山脉|群山|mountains?", "mountains"),
+    (r"车站|月台|站台|station|platform", "a station platform"),
+    (r"桥|bridge", "a bridge"),
+    (r"走廊|过道|corridor|hallway", "a corridor"),
+    (r"屋顶|楼顶|rooftop", "a rooftop"),
+    (r"舞台|stage", "a stage"),
+    (r"夜晚|夜色|深夜|夜里|night|nighttime|midnight", "at night"),
+    (r"黄昏|夕阳|日落|dusk|sunset|golden hour", "at dusk / golden hour"),
+    (r"清晨|早晨|黎明|dawn|early morning", "in the early morning"),
+    (r"正午|白天|daytime|noon|midday", "in daylight"),
+]
+_PROP_PATTERNS = [
+    (r"拐杖|手杖|拄拐|cane|walking stick", "black cane"),
+    (r"礼帽|高帽|top hat", "black top hat"),
+    (r"围巾|scarf", "long scarf"),
+    (r"大衣|长外套|风衣|overcoat|long coat|trench coat", "long coat"),
+    (r"手套|gloves?", "gloves"),
+    (r"手表|腕表|wristwatch|watch", "wristwatch"),
+    (r"雨伞|纸伞|伞|umbrella", "umbrella"),
+    (r"灯笼|lantern", "lanterns"),
+    (r"刀|剑|长刀|sword|blade", "a sword"),
+    (r"枪|手枪|步枪|gun|pistol|rifle", "a gun"),
+    (r"手机|phone", "a phone"),
+    (r"书|书本|book", "a book"),
+    (r"花束|花|flowers?", "flowers"),
+]
+_LIGHT_PATTERNS = [
+    (r"路灯|街灯|street ?lamps?|streetlights?", "warm street lamps"),
+    (r"逆光|轮廓光|backlight|rim light", "backlight / rim light"),
+    (r"月光|moonlight", "moonlight"),
+    (r"阳光|日光|sunlight|sunshine", "sunlight"),
+    (r"霓虹|neon", "neon light"),
+    (r"烛光|candlelight", "candlelight"),
+    (r"聚光灯|spotlight|spot light", "spotlight"),
+    (r"火光|firelight|fire glow", "firelight"),
+    (r"顶光|侧光|柔和光|soft light|top light|side light", "directional studio light"),
+]
+_CAMERA_PATTERNS = [
+    (r"推镜头|推近|推进|缓推|缓慢推近|dolly in|push in|push-in", "push-in"),
+    (r"拉镜头|拉远|后拉|dolly out|pull out|pull-back|pull back", "pull-back"),
+    (r"急推|快速推近|snap zoom|crash zoom", "fast push-in / crash zoom"),
+    (r"摇镜头|左右摇|左摇|右摇|摇摄|pan(?:ning)?", "horizontal pan"),
+    (r"上摇|下摇|俯仰摇|俯摇|仰摇|tilt", "vertical tilt"),
+    (r"横移|平移|侧移|滑轨|轨道镜|lateral track|truck shot|slider", "lateral track / slider"),
+    (r"跟拍|跟随|跟着|跟镜头|follow shot|tracking shot", "follow shot"),
+    (r"环绕|绕拍|弧线绕|围绕.{0,8}(?:转|移动)|orbit|arc shot", "orbit / arc shot"),
+    (r"升降|摇臂|升高|升起|上升|crane up|jib|boom up", "crane / jib up"),
+    (r"下降|降落|crane down|boom down", "crane down"),
+    (r"高角度俯拍|俯拍|俯视|高空俯拍|俯瞰|顶视|top[- ]down|overhead|bird'?s[- ]eye|high[- ]angle", "high-angle overhead view"),
+    (r"低角度仰拍|仰拍|低角度|低机位|虫视角|low[- ]angle|worm'?s[- ]eye", "low-angle shot"),
+    (r"平视|eye[- ]level", "eye-level shot"),
+    (r"特写镜头|特写|大特写|close[- ]?up|extreme close[- ]?up", "close-up"),
+    (r"中景|medium shot", "medium shot"),
+    (r"近景|medium close[- ]?up", "medium close-up"),
+    (r"全景|远景|广角远景|wide shot|full shot|long shot", "wide / full shot"),
+    (r"过肩镜头|过肩|越过肩膀|over[- ]the[- ]shoulder|OTS", "over-the-shoulder shot"),
+    (r"主观视角|主观镜头|第一人称|POV|point of view", "POV shot"),
+    (r"双人镜头|两人同框|two[- ]shot", "two-shot"),
+    (r"手持跟拍|手持|handheld", "handheld follow"),
+    (r"固定机位|镜头固定|静止镜头|static camera|locked[- ]off", "locked-off static camera"),
+    (r"变焦推近|变焦拉远|变焦|zoom in|zoom out", "zoom"),
+    (r"焦点转移|跟焦|rack focus|pull focus", "rack focus"),
+    (r"荷兰角|倾斜构图|dutch angle|canted angle", "Dutch angle"),
+    (r"航拍|无人机|drone shot|aerial shot", "aerial shot"),
+    (r"正面视角|正面|front view|front shot", "frontal view"),
+    (r"侧面视角|侧面|侧拍|side view|profile shot", "side view"),
+    (r"背面视角|背面|背后拍|rear view|back view", "rear view"),
+    (r"越肩反打|反打镜头|reverse shot|shot-reverse-shot", "reverse shot"),
+    (r"镜面反射|水面倒影|反射镜头|reflection shot", "reflection shot"),
+    (r"慢动作|slow motion|slow-mo", "slow motion"),
+]
+_FACING_PATTERNS = [
+    (r"侧背面|侧背|侧后方|three[- ]quarter (?:rear|back)|rear three[- ]quarter", "three-quarter rear view (side-back)"),
+    (r"背对镜头|背向镜头|背对|背影|背面镜头|facing away|back to (?:the )?camera|from behind", "back to camera / facing away"),
+    (r"面向镜头|面对镜头|正对镜头|朝向镜头|facing (?:the )?camera|toward(?:s)? (?:the )?camera", "facing the camera"),
+    (r"侧脸|侧面|侧身|侧颜|side profile|profile view|three[- ]quarter view", "side profile / three-quarter view"),
+    (r"朝向左侧|面向左侧|面向左方|转向左侧|facing (?:screen[- ])?left|turned to (?:the )?left", "facing screen-left"),
+    (r"朝向右侧|面向右侧|面向右方|转向右侧|facing (?:screen[- ])?right|turned to (?:the )?right", "facing screen-right"),
+]
+_MOTION_PATTERNS = [
+    (r"走向镜头|向镜头走|朝镜头走|走近镜头|walk(?:s|ing)? towards? (?:the )?camera|moving towards? (?:the )?camera", "moving toward the camera"),
+    (r"走远|远离镜头|向远处走|走向远处|朝远处走|walk(?:s|ing)? away|moving away from (?:the )?camera", "moving away from the camera"),
+    (r"从左(?:往|向|到)右|left[- ]to[- ]right|cross(?:es|ing)? (?:the )?(?:frame|screen) from left to right", "moving left-to-right across the frame"),
+    (r"从右(?:往|向|到)左|right[- ]to[- ]left|cross(?:es|ing)? (?:the )?(?:frame|screen) from right to left", "moving right-to-left across the frame"),
+    (r"向左(?:走|移动|跑|飘|飞|转身|侧移)|向左侧|move(?:s|ing)? (?:to )?(?:the )?left|screen[- ]left", "moving screen-left"),
+    (r"向右(?:走|移动|跑|飘|飞|转身|侧移)|向右侧|move(?:s|ing)? (?:to )?(?:the )?right|screen[- ]right", "moving screen-right"),
+    (r"向前(?:走|移动|跑|冲)|move(?:s|ing)? forward", "moving forward"),
+    (r"向后(?:退|移动|走)|后退|回退|move(?:s|ing)? back(?:ward)?", "moving backward"),
+    (r"向上|升起|上升|ascending|rising|move(?:s|ing)? up", "moving upward"),
+    (r"向下|下落|落下|降下|descending|falling|move(?:s|ing)? down", "moving downward"),
+]
+
+
+def _match_labels(text, patterns):
+    out = []
+    for pat, label in patterns:
+        try:
+            if re.search(pat, text or "", flags=re.I) and label not in out:
+                out.append(label)
+        except re.error:
+            continue
+    return out
+
+
+def infer_scene_direction(text):
+    """从整段/分段提示词中自动推理场景锚点、道具、光线、运镜、朝向与运动方向。"""
+    t = (text or "").strip()
+    layout = []
+    for frag in re.split(r"[，。；;,.!?！？\n]+", t):
+        frag = frag.strip()
+        if not frag or len(frag) > 80:
+            continue
+        # 排除镜头/动作句子，只保留空间布局线索（如“街道右侧有一排路灯”）
+        if re.search(r"(镜头|相机|机位|运镜|视角|camera|shot|angle)", frag, re.I):
+            continue
+        if re.search(r"(走向|走过|走到|走近|走向|移动|转身|进入|离开|奔跑|跑|飞出|飞到|飘向|飘落)", frag):
+            continue
+        if re.search(r"(左|右|两侧|一侧|旁边|旁侧|尽头|远处|前景|背景|上方|下方|中央|中间|身前|身后|脚下|头顶|身旁)", frag):
+            if re.search(r"(街|路|房|灯|树|门|窗|墙|桌|椅|台|桥|车|雪|山|海|森|人|身影|舞台|镜|屋|建筑|走廊|栅栏|围栏|地面|天空|雪地|木板|石|光)", frag):
+                layout.append(frag)
+                if len(layout) >= 3:
+                    break
+    scene = _match_labels(t, _SCENE_PATTERNS)
+    if "an empty deserted street" in scene and "a street" in scene:
+        scene.remove("a street")
+    return {
+        "scene": scene,
+        "props": _match_labels(t, _PROP_PATTERNS),
+        "light": _match_labels(t, _LIGHT_PATTERNS),
+        "camera": _match_labels(t, _CAMERA_PATTERNS),
+        "facing": _match_labels(t, _FACING_PATTERNS),
+        "motion": _match_labels(t, _MOTION_PATTERNS),
+        "layout_cues": layout,
+    }
+
+
+_NEW_SCENE_RE = re.compile(
+    r"新场景|场景切换|切换场景|换场景|转到|切换到|切换至|来到|空间转换|转场|"
+    r"scene\s+change|new\s+scene|cut\s+to|arrive\s+at|move\s+to|change\s+scene",
+    re.I)
+
+
+def _is_new_scene(text):
+    """检测本段是否显式要求切换到新场景/新地点（用于重置场景记忆）。"""
+    return bool(_NEW_SCENE_RE.search(text or ""))
+
+
+def distill_tail_caption(caption):
+    """从 VLM 尾帧描述中提取最影响场景记忆/方向的空间信息（<=340 字符）。"""
+    c = re.sub(r"\s+", " ", caption or "").strip()
+    if not c:
+        return ""
+    if len(c) <= 340:
+        return c
+    parts = [p.strip() for p in re.split(r"[.;]\s+", c) if p.strip()]
+    keep = [p for p in parts if re.search(
+        r"left|right|center|middle|fore|back|facing|toward|away|profile|angle|close|medium|wide|top|low|high|light|lamp|snow|street|house|tree|door|window|watch|cane|hat|coat|scarf|walking|standing|subject|man|character", p, re.I)]
+    out = "; ".join(keep[:8]) or c
+    return out[:340]
 
 
 def asset_path(name):
@@ -813,6 +1024,8 @@ class App:
         self.render_proc = None
         self.serve_proc = None
         self._render_outfile = None
+        self._sr_proc = None
+        self._sr_cancel = False
         self._resize_job = None
         self._ui_w = 0
         self.uf = 1.0
@@ -845,15 +1058,15 @@ class App:
         self._make_fonts()
         self._setup_style()
 
-        w = int(1120 * self.ds)
-        h = int(950 * self.ds)
+        w = int(1240 * self.ds)
+        h = int(880 * self.ds)
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
         w = min(w, sw - 60)
         h = min(h, sh - 80)
         x = max(0, (sw - w) // 2)
         root.geometry("%dx%d+%d+%d" % (w, h, x, 10))
-        root.minsize(int(760 * self.ds), int(600 * self.ds))
+        root.minsize(int(980 * self.ds), int(640 * self.ds))
 
         self._build_ui()
         self._refresh_status()
@@ -914,250 +1127,374 @@ class App:
                 self.root.option_add(pat, val)
             except Exception:
                 pass
+        try:
+            self.style.configure("Studio.TNotebook", background=BG, borderwidth=0,
+                                 tabmargins=(0, 0, 0, 0), relief="flat")
+            self.style.configure("Studio.TNotebook.Tab", background=CARD, foreground=MUTED,
+                                 padding=(18, 10), font=self._font("btn"), borderwidth=0)
+            self.style.map("Studio.TNotebook.Tab",
+                           background=[("selected", CARD2), ("active", "#44324b")],
+                           foreground=[("selected", ACCENT), ("active", TEXT)],
+                           expand=[("selected", (0, 0, 0, 1))])
+        except Exception:
+            pass
 
     # ---------- 界面 ----------
     def _build_ui(self):
+        self._build_ui_v2()
+
+    def _build_ui_v2(self):
         ds = self.ds
         self.root.configure(bg=BG)
+        self.root.grid_rowconfigure(0, weight=0)
+        self.root.grid_rowconfigure(1, weight=1)
+        self.root.grid_rowconfigure(2, weight=0)
+        self.root.grid_columnconfigure(0, weight=1)
 
-        self.banner = tk.Canvas(self.root, height=int(120 * ds), bg=CARD, highlightthickness=0)
-        self.banner.pack(fill="x")
+        # ---- 顶部横幅 ----
+        self.banner = tk.Canvas(self.root, height=int(96 * ds), bg=CARD, highlightthickness=0)
+        self.banner.grid(row=0, column=0, sticky="ew")
 
-        body = tk.Frame(self.root, bg=BG)
-        body.pack(fill="both", expand=True, padx=int(18 * ds), pady=(int(12 * ds), int(14 * ds)))
+        # ---- 主区域：左侧标签页 + 右侧常驻日志 ----
+        shell = tk.Frame(self.root, bg=BG)
+        shell.grid(row=1, column=0, sticky="nsew", padx=int(16 * ds), pady=(int(10 * ds), int(8 * ds)))
+        shell.grid_rowconfigure(0, weight=1)
+        shell.grid_columnconfigure(0, weight=1)
+        shell.grid_columnconfigure(1, weight=0, minsize=int(380 * ds))
 
-        # --- 提示词 ---
-        pcard = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        pcard.pack(fill="x", pady=(0, int(10 * ds)))
-        tk.Label(pcard, text="提示词  PROMPT", font=self._font("section"), bg=CARD, fg=MUTED,
-                 anchor="w").pack(fill="x", padx=int(14 * ds), pady=(int(10 * ds), int(4 * ds)))
-        self.prompt_box = tk.Text(pcard, height=3, wrap="word", font=self._font("body"),
+        def card(parent, title, subtitle=""):
+            outer = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+            head = tk.Frame(outer, bg=CARD)
+            head.pack(fill="x", padx=int(16 * ds), pady=(int(11 * ds), int(4 * ds)))
+            bar = tk.Frame(head, bg=ACCENT, width=int(4 * ds), height=int(18 * ds))
+            bar.pack(side="left", padx=(0, int(8 * ds)))
+            bar.pack_propagate(False)
+            tk.Label(head, text=title, font=self._font("section"), bg=CARD, fg=TEXT, anchor="w").pack(side="left")
+            if subtitle:
+                tk.Label(head, text=subtitle, font=self._font("small"), bg=CARD, fg=MUTED, anchor="w").pack(
+                    side="left", padx=(int(10 * ds), 0))
+            inner = tk.Frame(outer, bg=CARD)
+            inner.pack(fill="both", expand=True, padx=int(16 * ds), pady=(int(2 * ds), int(11 * ds)))
+            return outer, inner
+
+        def row(parent, pady=None):
+            r = tk.Frame(parent, bg=CARD)
+            r.pack(fill="x", pady=(0, int(6 * ds)) if pady is None else pady)
+            return r
+
+        def label(p, text):
+            return tk.Label(p, text=text, font=self._font("small"), bg=CARD, fg=MUTED)
+
+        def chk(p, text, var, padx=0):
+            w = tk.Checkbutton(p, text=text, variable=var, font=self._font("small"), bg=CARD, fg=TEXT,
+                               selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT,
+                               highlightthickness=0, bd=0)
+            if padx:
+                w.pack(side="left", padx=(int(padx * ds), 0))
+            return w
+
+        def muted(p, text):
+            return tk.Label(p, text=text, font=self._font("small"), bg=CARD, fg=MUTED, anchor="w", justify="left")
+
+        def entry(p, var, width=None):
+            kw = dict(textvariable=var, font=self._font("combo"), bg=FIELD, fg=TEXT, insertbackground=TEXT,
+                      relief="flat", highlightbackground=BORDER, highlightcolor=ACCENT, highlightthickness=1)
+            if width is not None:
+                kw["width"] = width
+            return tk.Entry(p, **kw)
+
+        # ---- 左侧标签页 ----
+        self.nb = ttk.Notebook(shell, style="Studio.TNotebook")
+        self.nb.grid(row=0, column=0, sticky="nsew", padx=(0, int(12 * ds)))
+
+        tab_create = tk.Frame(self.nb, bg=BG)
+        tab_char = tk.Frame(self.nb, bg=BG)
+        tab_long = tk.Frame(self.nb, bg=BG)
+        tab_tools = tk.Frame(self.nb, bg=BG)
+        self.nb.add(tab_create, text="  ① 创作  ")
+        self.nb.add(tab_char, text="  ② 角色与素材  ")
+        self.nb.add(tab_long, text="  ③ 长视频与画质  ")
+        self.nb.add(tab_tools, text="  ④ 工具  ")
+
+        # ---------- ① 创作 ----------
+        pcard, pin = card(tab_create, "提示词", "描述画面、动作、镜头与台词；<d>…</d> 内为台词")
+        pcard.pack(fill="both", expand=True, pady=(0, int(10 * ds)))
+        self.prompt_box = tk.Text(pin, height=7, wrap="word", font=self._font("body"),
                                   bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
                                   highlightbackground=BORDER, highlightcolor=ACCENT, highlightthickness=1,
-                                  padx=int(8 * ds), pady=int(6 * ds), spacing1=2, spacing3=2)
-        self.prompt_box.pack(fill="x", padx=int(14 * ds), pady=(0, int(12 * ds)))
+                                  padx=int(10 * ds), pady=int(8 * ds), spacing1=2, spacing3=2)
+        self.prompt_box.pack(fill="both", expand=True)
         self.prompt_box.insert("1.0", DEFAULT_PROMPT)
 
-        # --- 参数 ---
-        qcard = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        qcard.pack(fill="x", pady=(0, int(10 * ds)))
-
-        row0 = tk.Frame(qcard, bg=CARD)
-        row0.pack(fill="x", padx=int(14 * ds), pady=(int(12 * ds), 0))
-        tk.Label(row0, text="角色预设", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
-        self.char_var = tk.StringVar(value=CHAR_NONE)
-        self.char_cb = self._combo(row0, self.char_var, [CHAR_NONE] + self._char_list(), 18)
-        self.char_cb.pack(side="left", padx=(int(6 * ds), int(10 * ds)))
-        self.char_cb.bind("<<ComboboxSelected>>", self.on_char_change)
-        self._btn(row0, "刷新", self.refresh_characters).pack(side="left")
-        self._btn(row0, "多角色…", self.pick_multiple_characters).pack(side="left", padx=(int(6 * ds), 0))
-        self._btn(row0, "知识库…", self.open_knowledge_library).pack(side="left", padx=(int(6 * ds), 0))
-        self._btn(row0, "隐性提示词…", self.edit_hidden_prompt).pack(side="left", padx=(int(6 * ds), 0))
-        self._btn(row0, "清除隐性", self.clear_hidden_prompt).pack(side="left", padx=(int(6 * ds), 0))
-        tk.Label(row0, text="选中角色自动套用参考图 / 音色 / 首尾帧；隐性提示词只在生成时拼接，不占提示词框",
-                 font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left", padx=(int(10 * ds), 0))
-
-        self.hidden_label = tk.Label(qcard, text="隐性提示词：无", anchor="w",
-                                     font=self._font("small"), bg=CARD, fg=ACCENT)
-        self.hidden_label.pack(fill="x", padx=int(14 * ds), pady=(int(4 * ds), 0))
-        self.kb_label = tk.Label(qcard, anchor="w", font=self._font("small"), bg=CARD, fg=MUTED,
-                                 text="知识库：输入“后空翻”“大笑”“忧郁地独舞”等关键词会自动匹配动作/神态/舞蹈/运镜库，动作类会自动带上人体动力链与舞蹈连贯性通则（细节不占提示词框）")
-        self.kb_label.pack(fill="x", padx=int(14 * ds), pady=(int(2 * ds), 0))
-
-        row1 = tk.Frame(qcard, bg=CARD)
-        row1.pack(fill="x", padx=int(14 * ds), pady=(int(12 * ds), 0))
-        tk.Label(row1, text="输出类型", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        gcard, gin = card(tab_create, "生成设置", "核心参数")
+        gcard.pack(fill="x")
+        r = row(gin)
+        label(r, "输出类型").pack(side="left")
         self.mode_var = tk.StringVar(value=MODES[0])
-        self.mode_cb = self._combo(row1, self.mode_var, MODES, 12)
+        self.mode_cb = self._combo(r, self.mode_var, MODES, 12)
         self.mode_cb.pack(side="left", padx=(int(6 * ds), int(14 * ds)))
         self.mode_cb.bind("<<ComboboxSelected>>", self.on_mode_change)
-
-        tk.Label(row1, text="尺寸", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        label(r, "尺寸").pack(side="left")
         self.size_var = tk.StringVar(value="736x416")
-        self._combo(row1, self.size_var, SIZES, 9).pack(side="left", padx=(int(6 * ds), int(14 * ds)))
-
-        tk.Label(row1, text="时长", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        self._combo(r, self.size_var, SIZES, 9).pack(side="left", padx=(int(6 * ds), int(14 * ds)))
+        label(r, "时长").pack(side="left")
         self.frames_var = tk.StringVar(value="3.0 秒")
-        self.frames_cb = self._combo(row1, self.frames_var, DUR_LABELS, 8)
+        self.frames_cb = self._combo(r, self.frames_var, DUR_LABELS, 8)
         self.frames_cb.pack(side="left", padx=(int(6 * ds), int(14 * ds)))
-
-        tk.Label(row1, text="种子", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        label(r, "种子").pack(side="left")
         self.seed_var = tk.StringVar(value="42")
-        tk.Entry(row1, textvariable=self.seed_var, width=5, font=self._font("combo"),
-                 bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
-                 highlightbackground=BORDER, highlightcolor=ACCENT, highlightthickness=1,
-                 justify="center").pack(side="left", padx=(int(6 * ds), int(14 * ds)))
+        entry(r, self.seed_var, 6).pack(side="left", padx=(int(6 * ds), 0))
 
-        tk.Label(row1, text="音频", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        r = row(gin)
+        label(r, "音频").pack(side="left")
         self.audio_var = tk.StringVar(value="generate")
-        self.audio_cb = self._combo(row1, self.audio_var, AUDIO, 13)
-        self.audio_cb.pack(side="left", padx=(int(6 * ds), 0))
+        self.audio_cb = self._combo(r, self.audio_var, AUDIO, 14)
+        self.audio_cb.pack(side="left", padx=(int(6 * ds), int(14 * ds)))
         self.no_speech_lock_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(row1, text="无 <d> 台词时强制闭口（只有 <d>…</d> 才说话）",
-                       variable=self.no_speech_lock_var,
-                       font=self._font("small"), bg=CARD, fg=TEXT, selectcolor=FIELD,
-                       activebackground=CARD, activeforeground=TEXT,
-                       highlightthickness=0, bd=0).pack(side="left", padx=(int(10 * ds), 0))
+        chk(r, "无 <d> 台词时强制闭口（只有 <d>…</d> 才说话）", self.no_speech_lock_var).pack(side="left")
 
-        row_ext = tk.Frame(qcard, bg=CARD)
-        row_ext.pack(fill="x", padx=int(14 * ds), pady=(int(8 * ds), 0))
-        tk.Label(row_ext, text="显存策略", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
-        self.vram_var = tk.StringVar(value=VRAM_PROFILES[0][0])
-        self._combo(row_ext, self.vram_var, [p[0] for p in VRAM_PROFILES], 15).pack(
-            side="left", padx=(int(6 * ds), int(12 * ds)))
-        tk.Label(row_ext, text="低档位自动分窗、减少预载；长视频 33.5~60.4 秒也会自动分窗拼接",
-                 font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
-
-        row_long = tk.Frame(qcard, bg=CARD)
-        row_long.pack(fill="x", padx=int(14 * ds), pady=(int(6 * ds), 0))
-        self.long_video_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(row_long, text="长视频分段（自动合并）",
-                       variable=self.long_video_var,
-                       font=self._font("small"), bg=CARD, fg=TEXT, selectcolor=FIELD,
-                       activebackground=CARD, activeforeground=TEXT,
-                       highlightthickness=0, bd=0).pack(side="left")
-        tk.Label(row_long, text="每段", font=self._font("small"), bg=CARD, fg=MUTED).pack(
-            side="left", padx=(int(8 * ds), 0))
-        self.seg_len_var = tk.StringVar(value="5.2 秒")
-        self._combo(row_long, self.seg_len_var, LONG_SEG_LABELS, 8).pack(
-            side="left", padx=(int(4 * ds), int(8 * ds)))
-        self.smart_long_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(row_long, text="智能续写（|| 分段 + 尾帧识别）",
-                       variable=self.smart_long_var,
-                       font=self._font("small"), bg=CARD, fg=TEXT, selectcolor=FIELD,
-                       activebackground=CARD, activeforeground=TEXT,
-                       highlightthickness=0, bd=0).pack(side="left")
-        self.native_extend_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(row_long, text="原生续写（--extend，动作更连贯）",
-                       variable=self.native_extend_var,
-                       font=self._font("small"), bg=CARD, fg=TEXT, selectcolor=FIELD,
-                       activebackground=CARD, activeforeground=TEXT,
-                       highlightthickness=0, bd=0).pack(side="left", padx=(int(6 * ds), 0))
-        self.subject_lock_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(row_long, text="主体点名册（防重复/多主体）",
-                       variable=self.subject_lock_var,
-                       font=self._font("small"), bg=CARD, fg=TEXT, selectcolor=FIELD,
-                       activebackground=CARD, activeforeground=TEXT,
-                       highlightthickness=0, bd=0).pack(side="left", padx=(int(6 * ds), 0))
-        tk.Label(row_long, text="首帧冻结", font=self._font("small"), bg=CARD, fg=MUTED).pack(
-            side="left", padx=(int(8 * ds), 0))
-        self.hold_frames_var = tk.StringVar(value="8 帧")
-        self._combo(row_long, self.hold_frames_var,
-                    ["关", "4 帧", "8 帧", "12 帧", "17 帧", "22 帧"], 5).pack(
-            side="left", padx=(int(4 * ds), 0))
-
-        row2 = tk.Frame(qcard, bg=CARD)
-        row2.pack(fill="x", padx=int(14 * ds), pady=(int(10 * ds), int(12 * ds)))
-        tk.Label(row2, text="输出目录", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        r = row(gin, pady=(0, 0))
+        label(r, "输出目录").pack(side="left")
         self.outdir_var = tk.StringVar(value=DEFAULT_OUT)
-        tk.Entry(row2, textvariable=self.outdir_var, font=self._font("combo"),
-                 bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
-                 highlightbackground=BORDER, highlightcolor=ACCENT, highlightthickness=1,
-                 ).pack(side="left", fill="x", expand=True, padx=(int(6 * ds), int(6 * ds)))
-        self._btn(row2, "浏览…", self.browse_outdir).pack(side="left")
+        entry(r, self.outdir_var).pack(side="left", fill="x", expand=True, padx=(int(6 * ds), int(6 * ds)))
+        self._btn(r, "浏览…", self.browse_outdir).pack(side="left")
         self.open_after_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(row2, text="完成后打开", variable=self.open_after_var,
-                       font=self._font("small"), bg=CARD, fg=TEXT, selectcolor=FIELD,
-                       activebackground=CARD, activeforeground=TEXT, highlightthickness=0,
-                       bd=0).pack(side="left", padx=(int(10 * ds), 0))
+        chk(r, "完成后打开", self.open_after_var, padx=8).pack(side="left")
 
-        # --- 图生视频：首帧 / 尾帧（可留空） ---
-        row3 = tk.Frame(qcard, bg=CARD)
-        row3.pack(fill="x", padx=int(14 * ds), pady=(0, int(8 * ds)))
-        tk.Label(row3, text="首帧图（图生视频）", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        # ---------- ② 角色与素材 ----------
+        c1, cin = card(tab_char, "角色与知识库", "选中角色自动套用参考图 / 音色 / 首尾帧；隐性提示词不占主框")
+        c1.pack(fill="x", pady=(0, int(8 * ds)))
+        r = row(cin)
+        label(r, "角色预设").pack(side="left")
+        self.char_var = tk.StringVar(value=CHAR_NONE)
+        self.char_cb = self._combo(r, self.char_var, [CHAR_NONE] + self._char_list(), 20)
+        self.char_cb.pack(side="left", padx=(int(6 * ds), int(8 * ds)))
+        self.char_cb.bind("<<ComboboxSelected>>", self.on_char_change)
+        self._btn(r, "刷新", self.refresh_characters).pack(side="left")
+        self._btn(r, "多角色…", self.pick_multiple_characters).pack(side="left", padx=(int(6 * ds), 0))
+        self._btn(r, "知识库…", self.open_knowledge_library).pack(side="left", padx=(int(6 * ds), 0))
+
+        r = row(cin)
+        self._btn(r, "隐性提示词…", self.edit_hidden_prompt).pack(side="left")
+        self._btn(r, "清除隐性", self.clear_hidden_prompt).pack(side="left", padx=(int(6 * ds), 0))
+        self.hidden_label = tk.Label(r, text="隐性提示词：无", anchor="w", font=self._font("small"),
+                                     bg=CARD, fg=ACCENT)
+        self.hidden_label.pack(side="left", padx=(int(10 * ds), 0))
+        self.kb_label = tk.Label(cin, anchor="w", justify="left", font=self._font("small"), bg=CARD, fg=MUTED,
+                                 wraplength=int(620 * ds),
+                                 text="知识库：输入“后空翻”“大笑”“忧郁地独舞”等关键词会自动匹配动作/神态/舞蹈/运镜/方向库，动作类会自动带上人体动力链与舞蹈连贯性通则；审美库自动加载通用审美，无需写专业术语（细节不占提示词框）")
+        self.kb_label.pack(fill="x", pady=(int(6 * ds), 0))
+
+        c2, cin2 = card(tab_char, "图片素材", "首帧（图生视频）/ 尾帧（可选）/ 参考图（可多选）")
+        c2.pack(fill="x", pady=(0, int(8 * ds)))
+        r = row(cin2)
+        label(r, "首帧图").pack(side="left", padx=(0, int(8 * ds)))
         self.first_frame_var = tk.StringVar(value="")
-        self.first_entry = tk.Entry(row3, textvariable=self.first_frame_var, font=self._font("combo"),
-                                    bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
-                                    highlightbackground=BORDER, highlightcolor=ACCENT, highlightthickness=1)
-        self.first_entry.pack(side="left", fill="x", expand=True, padx=(int(6 * ds), int(6 * ds)))
-        self.btn_first = self._btn(row3, "选择图片…", self.browse_first_frame)
+        self.first_entry = entry(r, self.first_frame_var)
+        self.first_entry.pack(side="left", fill="x", expand=True, padx=(0, int(6 * ds)))
+        self.btn_first = self._btn(r, "选择图片…", self.browse_first_frame)
         self.btn_first.pack(side="left")
-        self.btn_first_clear = self._btn(row3, "清除", self.clear_first_frame)
+        self.btn_first_clear = self._btn(r, "清除", self.clear_first_frame)
         self.btn_first_clear.pack(side="left", padx=(int(6 * ds), 0))
 
-        row4 = tk.Frame(qcard, bg=CARD)
-        row4.pack(fill="x", padx=int(14 * ds), pady=(0, int(12 * ds)))
-        tk.Label(row4, text="尾帧图（可选）", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        r = row(cin2)
+        label(r, "尾帧图").pack(side="left", padx=(0, int(8 * ds)))
         self.last_frame_var = tk.StringVar(value="")
-        self.last_entry = tk.Entry(row4, textvariable=self.last_frame_var, font=self._font("combo"),
-                                   bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
-                                   highlightbackground=BORDER, highlightcolor=ACCENT, highlightthickness=1)
-        self.last_entry.pack(side="left", fill="x", expand=True, padx=(int(6 * ds), int(6 * ds)))
-        self.btn_last = self._btn(row4, "选择图片…", self.browse_last_frame)
+        self.last_entry = entry(r, self.last_frame_var)
+        self.last_entry.pack(side="left", fill="x", expand=True, padx=(0, int(6 * ds)))
+        self.btn_last = self._btn(r, "选择图片…", self.browse_last_frame)
         self.btn_last.pack(side="left")
-        self.btn_last_clear = self._btn(row4, "清除", self.clear_last_frame)
+        self.btn_last_clear = self._btn(r, "清除", self.clear_last_frame)
         self.btn_last_clear.pack(side="left", padx=(int(6 * ds), 0))
 
-        row5 = tk.Frame(qcard, bg=CARD)
-        row5.pack(fill="x", padx=int(14 * ds), pady=(0, int(12 * ds)))
-        tk.Label(row5, text="参考图（可多选）", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        r = row(cin2, pady=(0, 0))
+        label(r, "参考图").pack(side="left", padx=(0, int(14 * ds)))
         self.refs_var = tk.StringVar(value="")
-        self.refs_entry = tk.Entry(row5, textvariable=self.refs_var, font=self._font("combo"),
+        self.refs_entry = tk.Entry(r, textvariable=self.refs_var, font=self._font("combo"),
                                    bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
                                    highlightbackground=BORDER, highlightcolor=ACCENT, highlightthickness=1,
                                    state="readonly", readonlybackground=FIELD)
-        self.refs_entry.pack(side="left", fill="x", expand=True, padx=(int(6 * ds), int(6 * ds)))
-        self.btn_refs_pick = self._btn(row5, "选择图片…", self.browse_refs)
+        self.refs_entry.pack(side="left", fill="x", expand=True, padx=(0, int(6 * ds)))
+        self.btn_refs_pick = self._btn(r, "选择图片…", self.browse_refs)
         self.btn_refs_pick.pack(side="left")
-        self.btn_refs_clear = self._btn(row5, "清除", self.clear_refs)
+        self.btn_refs_clear = self._btn(r, "清除", self.clear_refs)
         self.btn_refs_clear.pack(side="left", padx=(int(6 * ds), 0))
 
-        row6 = tk.Frame(qcard, bg=CARD)
-        row6.pack(fill="x", padx=int(14 * ds), pady=(0, int(12 * ds)))
-        tk.Label(row6, text="角色音色（参考音频）", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left")
+        c3, cin3 = card(tab_char, "声音与唱词", "角色音色参考 · 插入台词 · 唱词音高")
+        c3.pack(fill="x")
+        r = row(cin3, pady=(0, 0))
+        label(r, "角色音色").pack(side="left", padx=(0, int(8 * ds)))
         self.voice_var = tk.StringVar(value="")
-        self.voice_entry = tk.Entry(row6, textvariable=self.voice_var, font=self._font("combo"),
-                                    bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
-                                    highlightbackground=BORDER, highlightcolor=ACCENT, highlightthickness=1)
-        self.voice_entry.pack(side="left", fill="x", expand=True, padx=(int(6 * ds), int(6 * ds)))
-        self.btn_voice_pick = self._btn(row6, "选择音频…", self.browse_voice)
+        self.voice_entry = entry(r, self.voice_var)
+        self.voice_entry.pack(side="left", fill="x", expand=True, padx=(0, int(6 * ds)))
+        self.btn_voice_pick = self._btn(r, "选择音频…", self.browse_voice)
         self.btn_voice_pick.pack(side="left")
-        self.btn_voice_clear = self._btn(row6, "清除", self.clear_voice)
+        self.btn_voice_clear = self._btn(r, "清除", self.clear_voice)
         self.btn_voice_clear.pack(side="left", padx=(int(6 * ds), 0))
-        self.btn_voice_line = self._btn(row6, "插入台词…", self.insert_voice_line)
+        self.btn_voice_line = self._btn(r, "插入台词…", self.insert_voice_line)
         self.btn_voice_line.pack(side="left", padx=(int(6 * ds), 0))
-        self.btn_pitch = self._btn(row6, "唱词音高…", self.open_pitch_editor)
+        self.btn_pitch = self._btn(r, "唱词音高…", self.open_pitch_editor)
         self.btn_pitch.pack(side="left", padx=(int(6 * ds), 0))
 
-        # --- 按钮 ---
-        bar = tk.Frame(body, bg=BG)
-        bar.pack(fill="x", pady=(0, int(10 * ds)))
+        # ---------- ③ 长视频与画质 ----------
+        l1, lin = card(tab_long, "长视频与连贯性", "自动分段、续写与合并")
+        l1.pack(fill="x", pady=(0, int(8 * ds)))
+        r = row(lin)
+        self.long_video_var = tk.BooleanVar(value=False)
+        chk(r, "长视频分段（自动合并）", self.long_video_var).pack(side="left")
+        label(r, "每段").pack(side="left", padx=(int(12 * ds), 0))
+        self.seg_len_var = tk.StringVar(value="5.2 秒")
+        self._combo(r, self.seg_len_var, LONG_SEG_LABELS, 8).pack(side="left", padx=(int(6 * ds), int(16 * ds)))
+        label(r, "首帧冻结").pack(side="left")
+        self.hold_frames_var = tk.StringVar(value="8 帧")
+        self._combo(r, self.hold_frames_var, ["关", "4 帧", "8 帧", "12 帧", "17 帧", "22 帧"], 6).pack(
+            side="left", padx=(int(6 * ds), 0))
 
-        self.btn_gen = self._btn(bar, "▶ 生成视频", self.start_render, kind="primary")
-        self.btn_gen.pack(side="left")
-        self.btn_stop = self._btn(bar, "■ 停止", self.stop_render, kind="danger")
-        self.btn_stop.configure(state="disabled")
-        self.btn_stop.pack(side="left", padx=(int(8 * ds), 0))
-        self._btn(bar, "打开输出目录", self.open_outdir).pack(side="left", padx=(int(8 * ds), 0))
-        self._btn(bar, "素材库", self.open_library).pack(side="left", padx=(int(8 * ds), 0))
-        self._btn(bar, "混音…", self.open_mix_dialog).pack(side="left", padx=(int(8 * ds), 0))
+        r = row(lin)
+        self.smart_long_var = tk.BooleanVar(value=True)
+        chk(r, "智能续写", self.smart_long_var).pack(side="left")
+        self.native_extend_var = tk.BooleanVar(value=True)
+        chk(r, "原生续写（尾帧锁帧）", self.native_extend_var, padx=10).pack(side="left")
+        self.subject_lock_var = tk.BooleanVar(value=True)
+        chk(r, "主体点名册", self.subject_lock_var, padx=10).pack(side="left")
+        self.scene_auto_var = tk.BooleanVar(value=True)
+        chk(r, "场景方向推理", self.scene_auto_var, padx=10).pack(side="left")
 
-        self.status_var = tk.StringVar(value="状态：…")
-        tk.Label(bar, textvariable=self.status_var, font=self._font("small"), bg=BG, fg=OK
-                 ).pack(side="left", padx=(int(14 * ds), 0))
+        muted(lin, "提示词可用 || 分段；[新镜头] 可开启独立机位。原生续写仅在音频为 none 时启用，否则自动回退为尾帧接龙。").pack(
+            fill="x", pady=(int(4 * ds), 0))
 
-        self._btn(bar, "检查环境", self.check_env).pack(side="right")
-        self.btn_srv_stop = self._btn(bar, "停止服务", self.stop_server)
+        l2, lin2 = card(tab_long, "显存与画质", "根据本机显存选择策略")
+        l2.pack(fill="x", pady=(0, int(8 * ds)))
+        r = row(lin2)
+        label(r, "显存策略").pack(side="left")
+        self.vram_var = tk.StringVar(value=VRAM_PROFILES[0][0])
+        self._combo(r, self.vram_var, [p[0] for p in VRAM_PROFILES], 16).pack(
+            side="left", padx=(int(6 * ds), int(12 * ds)))
+        label(r, "低档位自动分窗、减少预载；长视频长于 33.5 秒也会自动分窗拼接").pack(side="left")
+
+        r = row(lin2, pady=(int(8 * ds), 0))
+        self.upscale_2x_var = tk.BooleanVar(value=False)
+        chk(r, "2x 超分（视频完成后自动）", self.upscale_2x_var).pack(side="left")
+        label(r, "Real-ESRGAN 2x，保留原音轨，自动另存 *_2x.mp4").pack(side="left", padx=(int(12 * ds), 0))
+
+        # ---------- ④ 工具 ----------
+        t1, tin = card(tab_tools, "输出与媒体工具", "生成之外的常用操作")
+        t1.pack(fill="x", pady=(0, int(8 * ds)))
+        r = row(tin, pady=(0, 0))
+        self._btn(r, "打开输出目录", self.open_outdir).pack(side="left")
+        self._btn(r, "素材库…", self.open_library).pack(side="left", padx=(int(8 * ds), 0))
+        self._btn(r, "混音…", self.open_mix_dialog).pack(side="left", padx=(int(8 * ds), 0))
+
+        t2, tin2 = card(tab_tools, "运行环境与本地服务", "诊断本机 tela / 模型 / 服务状态")
+        t2.pack(fill="x", pady=(0, int(8 * ds)))
+        r = row(tin2, pady=(0, 0))
+        self._btn(r, "检查环境", self.check_env).pack(side="left")
+        self.btn_srv = self._btn(r, "启动本地服务", self.start_server)
+        self.btn_srv.pack(side="left", padx=(int(8 * ds), 0))
+        self.btn_srv_stop = self._btn(r, "停止服务", self.stop_server)
         self.btn_srv_stop.configure(state="disabled")
-        self.btn_srv_stop.pack(side="right", padx=(0, int(8 * ds)))
-        self.btn_srv = self._btn(bar, "启动本地服务", self.start_server)
-        self.btn_srv.pack(side="right")
+        self.btn_srv_stop.pack(side="left", padx=(int(8 * ds), 0))
+        muted(tin2, "本地服务用于调试接口；日常生成直接点击下方「生成视频」即可。").pack(fill="x", pady=(int(8 * ds), 0))
 
-        # --- 日志 ---
-        lcard = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        lcard.pack(fill="both", expand=True)
-        tk.Label(lcard, text="日志  LOG", font=self._font("section"), bg=CARD, fg=MUTED,
-                 anchor="w").pack(fill="x", padx=int(14 * ds), pady=(int(10 * ds), int(4 * ds)))
-        logwrap = tk.Frame(lcard, bg="#0a0f1c")
-        logwrap.pack(fill="both", expand=True, padx=int(12 * ds), pady=(0, int(10 * ds)))
+        t3, tin3 = card(tab_tools, "界面提示", "")
+        t3.pack(fill="x")
+        muted(tin3, "① 创作：提示词、输出参数、输出目录\n② 角色与素材：角色预设、知识库、首尾帧/参考图、角色音色与唱词\n③ 长视频与画质：分段续写、主体/场景控制、显存、2x 超分\n④ 工具：输出目录、素材库、混音、环境检查与本地服务").pack(fill="x")
+
+        t4, tin4 = card(tab_tools, "灵感画廊", "本地 MiniMax-H3 生成 · 点击缩略图可换主视觉")
+        t4.pack(fill="x")
+        gal = tk.Frame(tin4, bg=CARD)
+        gal.pack(fill="x")
+        self._gallery_photos = []
+        for fn, title in (("art_garden.png", "春日园林"), ("art_meadow.png", "暖阳花海"), ("art_city.png", "霓虹老街")):
+            pth = asset_path(os.path.join("art", fn))
+            cell = tk.Frame(gal, bg=CARD2, highlightbackground=BORDER, highlightthickness=1)
+            cell.pack(side="left", fill="x", expand=True, padx=(0, int(8 * ds)))
+            try:
+                if not os.path.exists(pth):
+                    raise FileNotFoundError(pth)
+                im = Image.open(pth).convert("RGB")
+                im.thumbnail((int(196 * ds), int(111 * ds)), Image.LANCZOS)
+                ph = ImageTk.PhotoImage(im)
+                self._gallery_photos.append(ph)
+                lbl = tk.Label(cell, image=ph, bg=CARD2, cursor="hand2")
+                lbl.pack(padx=int(4 * ds), pady=(int(4 * ds), int(2 * ds)))
+                cap = tk.Label(cell, text=title, font=self._font("small"), bg=CARD2, fg=TEXT, cursor="hand2")
+                cap.pack(pady=(0, int(4 * ds)))
+
+                def make_cb(pp=pth):
+                    def _cb(_e=None):
+                        if not HAS_PIL or not os.path.exists(pp):
+                            return
+                        self._banner_asset = pp
+                        self._banner_src = Image.open(pp).convert("RGB")
+                        self._draw_banner()
+                        self.log("主视觉已切换：" + os.path.basename(pp))
+                    return _cb
+                cb = make_cb()
+                lbl.bind("<Button-1>", cb)
+                cap.bind("<Button-1>", cb)
+            except Exception:
+                tk.Label(cell, text=title, font=self._font("small"), bg=CARD2, fg=MUTED).pack(pady=int(18 * ds))
+
+        # ---- 右侧常驻日志（大窗/最大化也始终可见） ----
+        lcard = tk.Frame(shell, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        lcard.grid(row=0, column=1, sticky="nsew")
+        lcard.grid_rowconfigure(1, weight=1)
+        lcard.grid_columnconfigure(0, weight=1)
+        lhead = tk.Frame(lcard, bg=CARD)
+        lhead.grid(row=0, column=0, columnspan=2, sticky="ew", padx=int(14 * ds), pady=(int(11 * ds), int(6 * ds)))
+        lbar = tk.Frame(lhead, bg=ACCENT, width=int(4 * ds), height=int(18 * ds))
+        lbar.pack(side="left", padx=(0, int(8 * ds)))
+        lbar.pack_propagate(False)
+        tk.Label(lhead, text="运行日志", font=self._font("section"), bg=CARD, fg=TEXT).pack(side="left")
+        tk.Label(lhead, text="LOG", font=self._font("small"), bg=CARD, fg=MUTED).pack(side="left", padx=(int(6 * ds), 0))
+
+        def log_copy():
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(self.log_box.get("1.0", "end-1c"))
+            except Exception:
+                pass
+
+        def log_clear():
+            self.log_box.configure(state="normal")
+            self.log_box.delete("1.0", "end")
+            self.log_box.configure(state="disabled")
+
+        for txt, cmd in (("复制", log_copy), ("清空", log_clear)):
+            tk.Button(lhead, text=txt, command=cmd, font=self._font("small"), bg=CARD2, fg=MUTED,
+                      activebackground="#46364f", activeforeground=TEXT, relief="flat", bd=0,
+                      highlightthickness=0, cursor="hand2", padx=int(9 * ds), pady=int(4 * ds)).pack(
+                side="right", padx=(int(4 * ds), 0))
+
+        logwrap = tk.Frame(lcard, bg="#140f18")
+        logwrap.grid(row=1, column=0, sticky="nsew", padx=int(12 * ds), pady=(0, int(8 * ds)))
+        logwrap.grid_rowconfigure(0, weight=1)
+        logwrap.grid_columnconfigure(0, weight=1)
         self.log_box = tk.Text(logwrap, height=8, state="disabled", wrap="word", font=self._font("log"),
-                               bg="#0a0f1c", fg="#b9cdf0", insertbackground=TEXT, relief="flat",
+                               bg="#140f18", fg="#efdfcf", insertbackground=TEXT, relief="flat",
                                highlightthickness=0, padx=int(10 * ds), pady=int(8 * ds))
-        sb = tk.Scrollbar(logwrap, command=self.log_box.yview, troughcolor="#0a0f1c",
+        sb = tk.Scrollbar(logwrap, command=self.log_box.yview, troughcolor="#140f18",
                           bg=CARD2, activebackground=ACCENT, width=12)
         self.log_box.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.log_box.pack(side="left", fill="both", expand=True)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.log_box.grid(row=0, column=0, sticky="nsew")
+        tk.Label(lcard, text="实时显示生成进度、参数与诊断信息", font=self._font("small"), bg=CARD, fg=MUTED,
+                 anchor="w").grid(row=2, column=0, columnspan=2, sticky="ew", padx=int(14 * ds), pady=(0, int(8 * ds)))
+
+        # ---- 底部操作栏 ----
+        abar = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        abar.grid(row=2, column=0, sticky="ew", padx=int(16 * ds), pady=(0, int(12 * ds)))
+        self.btn_gen = self._btn(abar, "▶ 生成视频", self.start_render, kind="primary")
+        self.btn_gen.pack(side="left", padx=(int(12 * ds), 0), pady=int(10 * ds))
+        self.btn_stop = self._btn(abar, "■ 停止", self.stop_render, kind="danger")
+        self.btn_stop.configure(state="disabled")
+        self.btn_stop.pack(side="left", padx=(int(8 * ds), 0), pady=int(10 * ds))
+        self.status_var = tk.StringVar(value="状态：…")
+        tk.Label(abar, textvariable=self.status_var, font=self._font("small"), bg=CARD, fg=OK,
+                 anchor="w").pack(side="left", padx=(int(14 * ds), 0))
+        tk.Label(abar, text="MiniMax-H3 · 本地离线", font=self._font("small"), bg=CARD, fg=MUTED).pack(
+            side="right", padx=int(14 * ds))
 
     def _combo(self, parent, var, values, width):
         return ttk.Combobox(parent, textvariable=var, values=values, width=width,
@@ -1167,11 +1504,11 @@ class App:
     def _btn(self, parent, text, command, kind="normal"):
         ds = self.ds
         if kind == "primary":
-            bg_, fg_, abg = ACCENT, "#06101f", ACCENT_HOVER
+            bg_, fg_, abg = ACCENT, "#1c111a", ACCENT_HOVER
         elif kind == "danger":
             bg_, fg_, abg = "#3a1d24", DANGER, "#4a2530"
         else:
-            bg_, fg_, abg = CARD2, TEXT, "#243356"
+            bg_, fg_, abg = CARD2, TEXT, "#46364f"
         return tk.Button(parent, text=text, command=command, font=self._font("btn"),
                          bg=bg_, fg=fg_, activebackground=abg, activeforeground=fg_,
                          relief="flat", bd=0, highlightthickness=0, cursor="hand2",
@@ -1193,7 +1530,7 @@ class App:
         w = self.root.winfo_width()
         if w < 10:
             return
-        uf = max(0.92, min(1.75, w / (1120.0 * self.ds)))
+        uf = max(0.94, min(1.16, w / (1240.0 * self.ds)))
         key = round(uf * 100)
         if key != self._ui_w:
             self._ui_w = key
@@ -1202,6 +1539,11 @@ class App:
                 f.configure(size=-max(9, int(round(px * self.ds * uf))))
             try:
                 self.root.option_add("*TCombobox*Listbox.font", str(self._font("combo")))
+            except Exception:
+                pass
+        if hasattr(self, 'kb_label'):
+            try:
+                self.kb_label.configure(wraplength=max(int(360 * self.ds), w - int(470 * self.ds)))
             except Exception:
                 pass
         self._draw_banner()
@@ -1222,8 +1564,11 @@ class App:
         if HAS_PIL:
             try:
                 if self._banner_src is None:
-                    p = asset_path("banner_raw.png")
+                    p = getattr(self, "_banner_asset", None) or asset_path("art/art_banner.png")
+                    if not os.path.exists(p):
+                        p = asset_path("banner_raw.png")
                     if os.path.exists(p):
+                        self._banner_asset = p
                         self._banner_src = Image.open(p).convert("RGB")
                 if self._banner_src is not None:
                     self._paint_banner(self._banner_src, c, w, h)
@@ -1252,7 +1597,7 @@ class App:
             t = min(1.0, x / lim)
             px[x, 0] = int(236 * (1 - t) ** 1.6)
         grad = grad.resize((w, h))
-        overlay = Image.new("RGBA", (w, h), (8, 13, 26, 0))
+        overlay = Image.new("RGBA", (w, h), (20, 12, 24, 0))
         overlay.putalpha(grad)
         im.alpha_composite(overlay)
 
@@ -1268,9 +1613,9 @@ class App:
         d = ImageDraw.Draw(im)
         tx = int(30 * self.ds)
         d.text((tx, h // 2 - title_px // 2 - int(14 * uf)), "MiniMax-H3",
-               font=f_title, fill=(232, 238, 252, 255))
+               font=f_title, fill=(252, 243, 231, 255))
         d.text((tx + 2, h // 2 + title_px // 2 - int(10 * uf)), "本地视频 · 图片生成工作室",
-               font=f_sub, fill=(150, 172, 210, 255))
+               font=f_sub, fill=(240, 211, 182, 255))
 
         self._banner_photo = ImageTk.PhotoImage(im)
         c.create_image(0, 0, anchor="nw", image=self._banner_photo)
@@ -2062,7 +2407,7 @@ class App:
         self._kb_last_hits = list(hits or [])
         try:
             if not hits:
-                self.kb_label.config(text="知识库：未命中（提示词里写“后空翻”“大笑”“忧郁地独舞”等会自动匹配动作/神态/舞蹈/人体结构库）")
+                self.kb_label.config(text="知识库：未命中（提示词里写“后空翻”“大笑”“忧郁地独舞”等会自动匹配动作/神态/舞蹈/运镜/方向库；审美库始终自动加载）")
                 return
             names = []
             for _cat, it, _m in hits:
@@ -2145,7 +2490,7 @@ class App:
         return groups
 
     def _build_subject_roster(self, raw_text):
-        """整段统计主体：支持 `两个角色A`、`角色A×3`、`角色A（2）`、`第3个角色A`。
+        """整段统计主体：支持 `两个灭霸`、`灭霸×3`、`灭霸（2）`、`第3个灭霸`。
 
         第 1 个实例沿用原有 `<Subject N>`；多出来的实例分配新的 `<Subject M>`。
         """
@@ -2232,7 +2577,7 @@ class App:
                     return tokens[max(1, min(n, len(tokens))) - 1]
 
                 toklist = self._roster_join_tokens(tokens)
-                # 1) 序数 / 编号：第一个角色A、角色A（2）、角色A#2
+                # 1) 序数 / 编号：第一个灭霸、灭霸（2）、灭霸#2
                 for alias in aliases:
                     ea = re.escape(alias)
                     s = re.sub(r"第\s*[（(]?\s*(" + num_pat + r")\s*[）)]?\s*(?:个|位|名|只)?\s*" + ea,
@@ -2240,20 +2585,20 @@ class App:
                     s = re.sub(ea + r"\s*[（(]\s*(\d+)\s*[）)]",
                                lambda m: _tok_of(m.group(1)), s)
                     s = re.sub(ea + r"\s*#(\d+)", lambda m: _tok_of(m.group(1)), s)
-                # 2) 计数短语：两个角色A / 三个...
+                # 2) 计数短语：两个灭霸 / 三个...
                 for alias in aliases:
                     ea = re.escape(alias)
                     s = re.sub(r"(?<!第)(" + num_pat + r")\s*(?:个|位|名|只|具|头|条|人)?\s*"
                                r"(?:不同的|独立的|相同的|一模一样的|一样的)?\s*" + ea,
                                lambda m: toklist, s)
-                # 3) 后缀计数：角色A×3 / 角色A x 3 / 角色A三个
+                # 3) 后缀计数：灭霸×3 / 灭霸 x 3 / 灭霸三个
                 for alias in aliases:
                     ea = re.escape(alias)
                     s = re.sub(ea + r"\s*(?:[×xX*]|乘以)\s*(" + num_pat + r")",
                                lambda m: toklist, s)
                     s = re.sub(ea + r"\s*(?:数量|个数)?\s*[为是:]?\s*(" + num_pat + r")\s*(?:个|位|名|只)",
                                lambda m: toklist, s)
-                # 4) 剩余无编号别名（含“角色A们”）整体指向全部实例
+                # 4) 剩余无编号别名（含“灭霸们”）整体指向全部实例
                 for alias in aliases:
                     ea = re.escape(alias)
                     s = re.sub(ea + r"们?", lambda m: toklist, s)
@@ -2336,7 +2681,7 @@ class App:
             bindings = list(getattr(self, "char_bindings", []) or [])
             if not bindings:
                 bindings = [(a, "<Subject 1>") for a in getattr(self, "char_aliases", []) if a]
-            # 角色别名（如“角色A”）在拼接时绑定到对应的 <Subject N>；
+            # 角色别名（如“灭霸”）在拼接时绑定到对应的 <Subject N>；
             # 但 <d>…</d> 里是台词正文，不替换（否则台词里会念出标签或破坏读音）。
             parts = re.split(r"(<d>.*?</d>)", user, flags=re.I | re.S)
             for i in range(0, len(parts), 2):
@@ -2348,9 +2693,12 @@ class App:
         # 台词正文不参与匹配，避免台词里的字眼误触动作条目。
         parts = re.split(r"(<d\b[^>]*>.*?</d>)", user, flags=re.I | re.S)
         kb_hits = []
+        core_added = False
         for i in range(0, len(parts), 2):
-            parts[i], hits = kb_apply(parts[i])
+            parts[i], hits = kb_apply(parts[i], include_core=not core_added)
             kb_hits.extend(hits)
+            if any(_c == "aesthetics" and _m == "auto" for _c, _it, _m in hits):
+                core_added = True
         user = "".join(parts)
         self._kb_set_hits(kb_hits)
         if not hidden:
@@ -2515,6 +2863,132 @@ class App:
             p2 = (p + "\n\n" + clause).strip()
         return p2
 
+    def _scene_direction_clause(self, raw_text, idx, total, prev_caption="", cut=False, memory=None):
+        """自动推理并生成场景记忆/方向/180°轴线/运镜意图约束（注入 detailed_description）。"""
+        inf = infer_scene_direction(raw_text)
+        base = (memory or {}).get("base") if isinstance(memory, dict) else None
+        if not isinstance(base, dict):
+            base = inf
+
+        def _merge(*seqs):
+            out = []
+            for seq in seqs:
+                for x in (seq or []):
+                    if x and x not in out:
+                        out.append(x)
+            return out
+
+        scene = _merge(base.get("scene"), inf.get("scene"))
+        props = _merge(base.get("props"), inf.get("props"))
+        light = _merge(base.get("light"), inf.get("light"))
+        camera = _merge(inf.get("camera"), [])
+        facing = _merge(inf.get("facing"), [])
+        motion = _merge(inf.get("motion"), [])
+        layout = _merge(inf.get("layout_cues"), [])
+        ongoing = idx > 1
+        new_scene = _is_new_scene(raw_text)
+        if new_scene:
+            base = inf
+            scene = _merge(inf.get("scene"), [])
+            props = _merge(inf.get("props"), [])
+            light = _merge(inf.get("light"), [])
+        parts = []
+        bits = []
+        if scene:
+            bits.append("setting=" + ", ".join(scene[:10]))
+        if props:
+            bits.append("key props=" + ", ".join(props[:8]))
+        if light:
+            bits.append("light=" + ", ".join(light[:5]))
+        if bits:
+            if new_scene:
+                parts.append(
+                    "NEW SCENE & DIRECTION MEMORY (segment %d of %d): %s. This segment explicitly switches "
+                    "to a new location/scene: establish the described environment freshly; do not carry over "
+                    "or reuse background layout, props, light direction or screen sides from earlier scenes."
+                    % (idx, total, "; ".join(bits)))
+            else:
+                parts.append(
+                    "SCENE & DIRECTION MEMORY (segment %d of %d): %s. Keep the same world location, "
+                    "background layout, weather, props and light direction from segment to segment unless "
+                    "explicitly changed; never mirror, swap or invent left/right sides of the background."
+                    % (idx, total, "; ".join(bits)))
+        if prev_caption and not new_scene:
+            cap = distill_tail_caption(prev_caption)
+            if cap:
+                parts.append("Previous tail spatial state (ground truth memory): " + cap)
+        if layout:
+            parts.append("Layout / screen-direction cues in this segment (keep these screen sides): " +
+                         " | ".join('"' + c + '"' for c in layout[:3]))
+        if camera:
+            parts.append("Inferred camera intent for this segment: " + ", ".join(camera[:8]) + ".")
+        if facing:
+            parts.append("Detected facing / orientation: " + ", ".join(facing[:5]) + ".")
+        if motion:
+            parts.append("Detected movement / flow: " + ", ".join(motion[:6]) + ".")
+        if cut:
+            if new_scene:
+                parts.append(
+                    "This is a NEW SHOT AND A NEW SCENE / NEW LOCATION: perform the explicitly described "
+                    "change of setting, angle and camera move as a clean cut; build the new location's "
+                    "background layout, props, lighting and screen-direction conventions from this "
+                    "segment's description; do not inherit the previous scene's layout or background. "
+                    "Keep the subject's identity, outfit and props consistent, and do not duplicate the subject.")
+            else:
+                parts.append(
+                    "This is a NEW SHOT from a different camera position: execute the explicitly described "
+                    "angle and camera move as a clean cut inside the SAME continuous location; keep the same "
+                    "background-side layout, light direction and screen-direction conventions unless this "
+                    "segment explicitly reverses them. Do not mirror the world or swap background sides.")
+        elif ongoing:
+            parts.append(
+                "Direction rules: obey the 180-degree axis; keep the camera on the same side unless an "
+                "axis crossing is explicitly described (cross by a continuous visible arc). Match camera "
+                "motion to the action and the subject's line of sight. Keep screen-left/right movement, "
+                "eye-line, facing and background anchors consistent with the previous tail; never flip the "
+                "image, reverse direction, teleport, or change the scene layout without an explicit instruction.")
+        else:
+            parts.append(
+                "Direction rules: obey the 180-degree axis; keep the camera on the same side unless an "
+                "axis crossing is explicitly described. Match camera motion to the action and line of "
+                "sight. Keep screen-left/right movement, eye-line, facing and background anchors "
+                "consistent throughout the video; never flip the image or change the scene layout "
+                "without an explicit instruction.")
+        if not camera and not facing and not motion:
+            parts.append(
+                "No camera, facing or direction change is explicitly specified: preserve the ongoing "
+                "camera side, lens, framing scale, subject facing and screen direction; any movement "
+                "continues along its current vector.")
+        if new_scene:
+            spatial_head = "SPATIAL DEPTH & 3D BLOCKING (new scene): Build a coherent three-dimensional world map for this new location."
+        else:
+            spatial_head = "SPATIAL DEPTH & 3D BLOCKING: Keep the established three-dimensional world map consistent with previous segments."
+        parts.append(
+            spatial_head + " Place subjects and key props at stable world positions in foreground, midground "
+            "and background layers; keep the same ground plane, horizon height and vanishing point across "
+            "shots. Camera movement must produce true parallax: near objects move more/faster than far ones "
+            "in the consistent direction, and the camera never slides the whole world as a flat backdrop. "
+            "Respect occlusion order (near occludes far); props and architecture must remain in place when "
+            "off-screen and reappear naturally after a pan/turn — never disappear, teleport, cross through "
+            "a surface, or change scale without cause. Anchor scale with fixed-size objects (tiles, steps, "
+            "doorways, furniture, lanterns). Keep the main light direction, color temperature and contact "
+            "shadows consistent; reflections/highlights shift plausibly with camera and light. Camera angle, "
+            "lens and framing scale change only as explicitly described, and spatial relationships must "
+            "remain legible and continuous through every move.")
+        parts.append(
+            "FAR-SHOT ANATOMY & FACE STABILITY: Every human figure must stay anatomically coherent even when "
+            "small, distant, turned away or moving fast. Preserve one consistent head-to-body ratio (about "
+            "7.5-8 heads for an adult), shoulder width, limb lengths and joint articulation; exactly two arms, "
+            "two legs, two hands with natural five-finger silhouettes, no extra or fused limbs. The face must "
+            "keep consistent skull shape and facial proportions: two symmetric eyes, one nose, one mouth, "
+            "correct brow/cheekbone/jaw/chin structure, ears placed at eye-to-nose height; never melt, smear, "
+            "duplicate or rewrite facial features as the camera pulls back. When the subject becomes smaller, "
+            "scale the whole body proportionally and anchor identity by silhouette, hairline/hat, costume "
+            "colors, posture and props; do not enlarge only the head or collapse the torso. Keep the spine, "
+            "pelvis and feet aligned with the ground; if the camera moves away, preserve readable facial "
+            "structure and costume color blocks rather than noise.")
+        return " ".join(parts)
+
     def _ollama_model(self):
         try:
             with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=2) as r:
@@ -2542,14 +3016,17 @@ class App:
             return ""
         q = (
             "You are a continuity supervisor for an AI video. Describe the attached LAST FRAME "
-            "factually and concisely in English (<=100 words). List: all visible characters/subjects "
-            "with their count, appearance/outfit, position and current pose/action; important props "
-            "and where they are; setting, lighting and time of day; camera framing. Do not guess "
+            "factually and concisely in English (<=120 words). List: all visible characters/subjects "
+            "with their count, appearance/outfit, EXACT position in frame (left/center/right, "
+            "foreground/midground/background), facing direction and current pose/action; which way they "
+            "are moving or looking (screen-left/right, toward/away from camera); important props and "
+            "their screen position; setting layout (which scenery is on the left, right, far "
+            "background), lighting direction and time of day; camera framing/angle. Do not guess "
             "story, do not add anything not visible."
         )
         payload = {
             "model": model, "prompt": q, "images": [b64], "stream": False,
-            "keep_alive": 0, "options": {"temperature": 0.2, "num_predict": 180},
+            "keep_alive": 0, "options": {"temperature": 0.2, "num_predict": 260},
         }
         try:
             req = urllib.request.Request(
@@ -2592,6 +3069,27 @@ class App:
         if la:
             cands.extend(glob.glob(os.path.join(
                 la, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "**", "ffmpeg.exe"), recursive=True))
+        cands.append(r"C:\Users\21251\AppData\Local\Microsoft\WinGet\Packages"
+                     r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-9.1-full_build\bin\ffmpeg.exe")
+        for c in cands:
+            if c and os.path.exists(c):
+                return c
+        return None
+
+    def find_upscaler_exe(self):
+        """Real-ESRGAN ncnn Vulkan（视频 2x 超分）。可设 TELA_REALESRGAN 指定 exe。"""
+        cands = []
+        env = (os.environ.get("TELA_REALESRGAN") or "").strip()
+        if env:
+            cands.append(env)
+        w = shutil.which("realesrgan-ncnn-vulkan")
+        if w:
+            cands.append(w)
+        cands.extend([
+            r"C:\MinimaxH3\tools\realesrgan-ncnn-vulkan\realesrgan-ncnn-vulkan.exe",
+            os.path.join(APP_DIR, "tools", "realesrgan-ncnn-vulkan", "realesrgan-ncnn-vulkan.exe"),
+            os.path.join(os.path.dirname(APP_DIR), "tools", "realesrgan-ncnn-vulkan", "realesrgan-ncnn-vulkan.exe"),
+        ])
         for c in cands:
             if c and os.path.exists(c):
                 return c
@@ -3073,7 +3571,7 @@ class App:
         ds = self.ds
         win = tk.Toplevel(self.root)
         self._kb_win = win
-        win.title("知识库 · 动作库 / 神态库 / 舞蹈库 / 运镜库 / 人体结构")
+        win.title("知识库 · 动作库 / 神态库 / 舞蹈库 / 运镜库 / 方向库 / 人体结构")
         win.configure(bg=BG)
         win.geometry("%dx%d" % (int(1100 * ds), int(720 * ds)))
         win.minsize(int(880 * ds), int(560 * ds))
@@ -3107,7 +3605,7 @@ class App:
         lb = tk.Listbox(lwrap, width=34, bg=FIELD, fg=TEXT, selectbackground=ACCENT,
                         selectforeground="#06101f", font=self._font("body"), relief="flat",
                         highlightthickness=0, activestyle="none")
-        sb = tk.Scrollbar(lwrap, command=lb.yview, troughcolor="#0a0f1c", bg=CARD2,
+        sb = tk.Scrollbar(lwrap, command=lb.yview, troughcolor="#140f18", bg=CARD2,
                           activebackground=ACCENT, width=12)
         lb.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -3336,8 +3834,10 @@ class App:
         b_new.configure(command=new_item)
         load_cat()
         win.protocol("WM_DELETE_WINDOW", lambda: (setattr(self, "_kb_win", None), win.destroy()))
-        self.log("知识库：%d 条动作、%d 条神态、%d 条舞蹈、%d 条人体结构（按名称/别名自动命中）" %
-                 (len(kb_load("actions")), len(kb_load("expressions")), len(kb_load("dances")), len(kb_load("anatomy"))))
+        self.log("知识库：%d 条动作、%d 条神态、%d 条舞蹈、%d 条运镜、%d 条方向、%d 条人体结构、%d 条审美（审美库自动加载）" %
+                 (len(kb_load("actions")), len(kb_load("expressions")), len(kb_load("dances")),
+                  len(kb_load("camera")), len(kb_load("directions")), len(kb_load("anatomy")),
+                  len(kb_load("aesthetics"))))
 
     def open_library(self):
         win = getattr(self, "_lib_win", None)
@@ -3398,7 +3898,7 @@ class App:
         lb = tk.Listbox(lwrap, bg=FIELD, fg=TEXT, selectbackground=ACCENT, selectforeground="#06101f",
                         font=self._font("body"), relief="flat", highlightthickness=0,
                         activestyle="none", selectmode="extended")
-        sb = tk.Scrollbar(lwrap, command=lb.yview, troughcolor="#0a0f1c", bg=CARD2,
+        sb = tk.Scrollbar(lwrap, command=lb.yview, troughcolor="#140f18", bg=CARD2,
                           activebackground=ACCENT, width=12)
         lb.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -3645,7 +4145,7 @@ class App:
             refresh()
 
         def new_package():
-            name = simpledialog.askstring("新建角色包", "角色包名称（例如 my-character）：", parent=win)
+            name = simpledialog.askstring("新建角色包", "角色包名称（例如 thanos）：", parent=win)
             if not name:
                 return
             nm = self._lib_new_package(name)
@@ -3714,7 +4214,7 @@ class App:
             cmd += ["--vram-budget", prof["budget"]]
         if prof["low"]:
             cmd += ["--preload-codecs", "off", "--qkv-chunk", "auto",
-                    "--refiner-residency", "host", "--ram-budget", "7gb"]
+                    "--refiner-residency", "host", "--ram-budget", os.environ.get("TELA_RAM_BUDGET", "7gb")]
         if not is_image:
             if extend_path:
                 cmd += ["--extend", "%s:%d" % (extend_path, int(extend_frames))]
@@ -3765,6 +4265,8 @@ class App:
         # 主体点名册：先看整段提示词（包括所有 || 分段），再合成每段。
         subject_lock_on = bool(getattr(self, "subject_lock_var", None) is not None
                                and self.subject_lock_var.get())
+        scene_auto_on = bool(getattr(self, "scene_auto_var", None) is not None
+                             and self.scene_auto_var.get())
         self._roster_info = self._build_subject_roster(prompt) if subject_lock_on else None
         if self._roster_info:
             try:
@@ -3854,6 +4356,17 @@ class App:
                     full_prompt = p2 if ok else (full_prompt.rstrip() + "\n" + lock)
             except Exception:
                 pass
+        long_on = (not is_image and getattr(self, "long_video_var", None) is not None
+                   and self.long_video_var.get())
+        if not is_image and scene_auto_on and not long_on:
+            try:
+                sc = self._scene_direction_clause(prompt, 1, 1, "", False, None)
+                if sc:
+                    p2, ok = self._append_to_prompt_section(full_prompt, "detailed_description", sc)
+                    full_prompt = p2 if ok else (full_prompt.rstrip() + "\n" + sc)
+                    self.log("场景方向自动推理：已写入场景记忆 / 屏幕方向 / 180°轴线 / 运镜意图约束")
+            except Exception as e:
+                self.log("场景方向自动推理失败（已忽略）：%s" % e)
         if not is_image:
             for label, p in (("首帧图", first_frame), ("尾帧图", last_frame),
                              ("唱词音轨", audio_arg if audio == AUDIO_SING else "")):
@@ -3946,6 +4459,7 @@ class App:
                 else:
                     self.log("智能续写：每段自动补充续写约束，并尝试用本地视觉模型识别上一段尾帧")
                 seg_prompts = []
+                seg_raws = []
                 cut_flags = [False] * nseg
                 roster = getattr(self, "_roster_info", None)
                 prev_active = set()
@@ -3965,6 +4479,7 @@ class App:
                     else:
                         beat = beats[min(i, len(beats) - 1)]
                     beat, cut_i = self._strip_cut_marker(beat)
+                    seg_raws.append(beat)
                     if cut_i and i > 0:
                         cut_flags[i] = True
                         self.log("分段 %d：检测到新镜头标记 → 从新机位/新分镜独立生成（不接上一段尾帧，不做原生续写）" % (i + 1))
@@ -3993,7 +4508,10 @@ class App:
                     self.log("主体点名册逐段锁定：" + " | ".join(seg_lock_logs))
             else:
                 seg_prompts = [full_prompt] * nseg
+                seg_raws = [prompt] * nseg
                 cut_flags = [False] * nseg
+            if scene_auto_on:
+                self.log("场景方向自动推理：已启用（场景记忆 + 屏幕方向 + 180°轴线 + 运镜意图）")
             hold_frames = 0
             try:
                 hv = self.hold_frames_var.get().strip()
@@ -4012,7 +4530,8 @@ class App:
             threading.Thread(target=self._run_long_split, args=(
                 seg_plan, first_frame, last_frame, outfile, size, audio_arg, seed,
                 is_image, audio, voices, prof, workdir, ff, sing_dur,
-                seg_prompts, smart_long, native_long, cut_flags, hold_frames), daemon=True).start()
+                seg_prompts, smart_long, native_long, cut_flags, hold_frames,
+                scene_auto_on, prompt, seg_raws), daemon=True).start()
             return
 
         cmd = self._build_render_cmd(frames, first_frame, last_frame, outfile, pf, size,
@@ -4188,14 +4707,20 @@ class App:
 
     def _run_long_split(self, seg_plan, first_frame, last_frame, outfile, size,
                         audio_arg, seed, is_image, audio, voices, prof, workdir, ff, sing_dur,
-                        seg_prompts, smart_long, native_long=False, cut_flags=None, hold_frames=0):
+                        seg_prompts, smart_long, native_long=False, cut_flags=None, hold_frames=0,
+                        scene_auto_on=False, scene_source="", seg_raws=None):
         n = len(seg_plan)
         cut_flags = list(cut_flags or [])
+        seg_raws = list(seg_raws or [])
         rc_final = 0
         seg_paths = []
         prev_first = first_frame or ""
         cum = 0
         prev_caption = ""
+        scene_mem = None
+        if scene_auto_on:
+            _src = scene_source or (seg_raws[0] if seg_raws else (seg_prompts[0] if seg_prompts else ""))
+            scene_mem = {"base": infer_scene_direction(_src)}
         try:
             for i, fr in enumerate(seg_plan):
                 if getattr(self, "_long_cancel", False):
@@ -4235,6 +4760,29 @@ class App:
                         self._ui_log("  续写提示已补充（第 %d 段 → 第 %d 段）" % (i, i + 1))
                 else:
                     seg_prompt = base_prompt
+                if scene_auto_on:
+                    raw_i = seg_raws[i] if i < len(seg_raws) else (
+                        seg_raws[0] if seg_raws else base_prompt)
+                    new_scene_i = _is_new_scene(raw_i)
+                    if new_scene_i:
+                        scene_mem = {"base": infer_scene_direction(raw_i)}
+                        self._ui_log("  [场景方向推理] 第 %d 段显式换景：重置场景记忆为新场景" % (i + 1))
+                    try:
+                        sc = self._scene_direction_clause(
+                            raw_i, i + 1, n, "" if new_scene_i else prev_caption, cut_here, scene_mem)
+                        if sc:
+                            p2, ok = self._append_to_prompt_section(
+                                seg_prompt, "detailed_description", sc)
+                            seg_prompt = p2 if ok else (seg_prompt.rstrip() + "\n" + sc)
+                            try:
+                                with open(os.path.join(workdir, "scene_mem_%02d.txt" % (i + 1)),
+                                          "w", encoding="utf-8") as sf:
+                                    sf.write(sc)
+                            except Exception:
+                                pass
+                            self._ui_log("  [场景方向推理] 已追加场景记忆 / 屏幕方向 / 180°轴线 / 运镜意图约束")
+                    except Exception as e:
+                        self._ui_log("  [场景方向推理] 跳过（%s）" % e)
                 if cut_here:
                     self._ui_log("  第 %d 段为新镜头位：按独立分镜生成（不接上一段尾帧；保留角色参考与主体锁定）" % (i + 1))
                 seg_pf = os.path.join(workdir, "prompt_%02d.txt" % (i + 1))
@@ -4452,26 +5000,217 @@ class App:
             self._long_running = False
             self.root.after(0, lambda: self._render_done(rc_final, outfile if rc_final == 0 else None))
 
+    def _maybe_start_upscale(self, out):
+        if not getattr(self, "upscale_2x_var", None) or not self.upscale_2x_var.get():
+            return False
+        try:
+            if self.mode_var.get().startswith("图片"):
+                self.log("2x超分：图片模式不启用（仅视频）")
+                return False
+        except Exception:
+            pass
+        if not str(out).lower().endswith((".mp4", ".mov", ".mkv", ".webm")):
+            return False
+        if not self.find_upscaler_exe():
+            self.log("2x超分：未找到 Real-ESRGAN ncnn 工具（C:\\MinimaxH3\\tools\\realesrgan-ncnn-vulkan），已跳过，保留原视频")
+            return False
+        self._sr_cancel = False
+        self._sr_proc = None
+        self.status_var.set("2x 超分中…")
+        self.btn_gen.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.log("2x超分：视频生成完成，开始 Real-ESRGAN 2x 超分（animevideov3，自动另存 *_2x.mp4）…")
+        threading.Thread(target=self._run_sr_worker, args=(out,), daemon=True).start()
+        return True
+
+    def _run_sr_worker(self, src):
+        sr_out, err = None, None
+        try:
+            sr_out = self._upscale_video_2x(src)
+        except Exception as e:
+            err = str(e)
+        self.root.after(0, lambda: self._sr_done(src, sr_out, err))
+
+    def _upscale_video_2x(self, src):
+        ff = self.find_ffmpeg_exe()
+        exe = self.find_upscaler_exe()
+        if not ff:
+            raise RuntimeError("未找到 ffmpeg")
+        if not exe:
+            raise RuntimeError("未找到 Real-ESRGAN ncnn 超分工具")
+        ffprobe = os.path.join(os.path.dirname(ff), "ffprobe.exe")
+        if not os.path.exists(ffprobe):
+            ffprobe = shutil.which("ffprobe") or ffprobe
+        info = {}
+        try:
+            cp_i = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=r_frame_rate,width,height",
+                 "-of", "default=noprint_wrappers=1", src],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+                creationflags=CREATE_NO_WINDOW)
+            for line in cp_i.stdout.decode("utf-8", "replace").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    info[k.strip()] = v.strip()
+        except Exception:
+            pass
+        fps = info.get("r_frame_rate") or "24/1"
+        if fps in ("0/0", ""):
+            fps = "24/1"
+        try:
+            ac = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "a:0",
+                 "-show_entries", "stream=index", "-of", "csv=p=0", src],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+                creationflags=CREATE_NO_WINDOW)
+            has_audio = bool(ac.stdout.strip())
+        except Exception:
+            has_audio = False
+        tmp = tempfile.mkdtemp(prefix="tela_sr2x_")
+        in_dir = os.path.join(tmp, "in")
+        out_dir = os.path.join(tmp, "out")
+        os.makedirs(in_dir, exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
+        try:
+            self._ui_log("  2x超分：抽帧中…")
+            cp = subprocess.run(
+                [ff, "-y", "-v", "error", "-i", src, "-map", "0:v:0",
+                 "-fps_mode", "passthrough", os.path.join(in_dir, "f_%08d.png")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800,
+                creationflags=CREATE_NO_WINDOW)
+            if cp.returncode != 0:
+                raise RuntimeError("抽帧失败：" + cp.stderr.decode("utf-8", "ignore")[-300:])
+            n_in = len([x for x in os.listdir(in_dir) if x.lower().endswith(".png")])
+            if n_in == 0:
+                raise RuntimeError("抽帧数为 0")
+            self._ui_log("  2x超分：共 %d 帧，Real-ESRGAN 处理中（2x，animevideov3）…" % n_in)
+            cmd = [exe, "-i", in_dir, "-o", out_dir, "-s", "2",
+                   "-n", "realesr-animevideov3", "-t", "256", "-j", "1:2:2",
+                   "-m", os.path.join(os.path.dirname(exe), "models")]
+            self._sr_proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=CREATE_NO_WINDOW)
+            last_bucket = -1
+            tail_lines = []
+            try:
+                for line in self._sr_proc.stdout:
+                    tail_lines.append(line.rstrip())
+                    if len(tail_lines) > 20:
+                        tail_lines = tail_lines[-20:]
+                    for piece in re.split(r"[\r\n]+", line):
+                        m = re.search(r"(\d+(?:\.\d+)?)\s*%", piece)
+                        if m:
+                            pct = float(m.group(1))
+                            bucket = int(pct // 10)
+                            if bucket != last_bucket:
+                                last_bucket = bucket
+                                self._ui_log("  2x超分进度：%d%%" % int(pct))
+                    if self._sr_cancel:
+                        try:
+                            self._sr_proc.kill()
+                        except Exception:
+                            pass
+                        break
+            finally:
+                rc = self._sr_proc.wait()
+            self._sr_proc = None
+            if self._sr_cancel:
+                raise RuntimeError("已停止 2x 超分")
+            if rc != 0:
+                raise RuntimeError("Real-ESRGAN 失败：" + " | ".join(tail_lines)[-400:])
+            out_files = sorted(x for x in os.listdir(out_dir) if x.lower().endswith(".png"))
+            if len(out_files) != n_in:
+                raise RuntimeError("超分输出帧数不符：%d/%d" % (len(out_files), n_in))
+            base, _ = os.path.splitext(src)
+            dst = base + "_2x.mp4"
+            self._ui_log("  2x超分：帧序列合成视频 + 回填原音轨…")
+            cmd = [ff, "-y", "-v", "error", "-framerate", fps, "-start_number", "1",
+                   "-i", os.path.join(out_dir, "f_%08d.png"), "-i", src, "-map", "0:v:0"]
+            if has_audio:
+                cmd += ["-map", "1:a:0", "-c:a", "copy"]
+            cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "16",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", dst]
+            cp = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                timeout=3600, creationflags=CREATE_NO_WINDOW)
+            if cp.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) == 0:
+                if has_audio:
+                    self._ui_log("  [重试] 音频流拷贝失败，改为 AAC 重新编码…")
+                    cmd = [ff, "-y", "-v", "error", "-framerate", fps, "-start_number", "1",
+                           "-i", os.path.join(out_dir, "f_%08d.png"), "-i", src,
+                           "-map", "0:v:0", "-map", "1:a:0",
+                           "-c:v", "libx264", "-preset", "medium", "-crf", "16",
+                           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                           "-movflags", "+faststart", dst]
+                    cp = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                        timeout=3600, creationflags=CREATE_NO_WINDOW)
+                if cp.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) == 0:
+                    raise RuntimeError("超分视频合成失败：" + cp.stderr.decode("utf-8", "ignore")[-300:])
+            return dst
+        finally:
+            self._sr_proc = None
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _sr_done(self, orig, sr_out, err):
+        self._sr_proc = None
+        cancelled = bool(self._sr_cancel)
+        self._sr_cancel = False
+        self.btn_gen.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        if sr_out and os.path.exists(sr_out) and os.path.getsize(sr_out) > 0:
+            self.status_var.set("完成 ✓ (2x 超分)")
+            self.log("✓ 2x 超分完成: %s  (%d KB)" % (sr_out, os.path.getsize(sr_out) / 1024))
+            if self.open_after_var.get():
+                try:
+                    os.startfile(sr_out)
+                except Exception:
+                    pass
+            return
+        if cancelled:
+            self.status_var.set("已停止")
+            self.log("已停止 2x 超分，保留原视频：%s" % orig)
+            return
+        self.status_var.set("完成（超分失败）")
+        self.log("✗ 2x 超分失败：%s；保留原视频：%s" % (err or "未知错误", orig))
+        if self.open_after_var.get():
+            try:
+                os.startfile(orig)
+            except Exception:
+                pass
+
     def _render_done(self, rc, out):
         self.render_proc = None
         self._long_running = False
-        self.btn_gen.configure(state="normal")
-        self.btn_stop.configure(state="disabled")
         if rc == 0 and out and os.path.exists(out) and os.path.getsize(out) > 0:
-            self.status_var.set("完成 ✓")
             self.log("✓ 生成完成: %s  (%d KB)" % (out, os.path.getsize(out) / 1024))
+            if self._maybe_start_upscale(out):
+                return
+            self.status_var.set("完成 ✓")
+            self.btn_gen.configure(state="normal")
+            self.btn_stop.configure(state="disabled")
             if self.open_after_var.get():
                 try:
                     os.startfile(out)
                 except Exception:
                     pass
         else:
+            self.btn_gen.configure(state="normal")
+            self.btn_stop.configure(state="disabled")
             self.status_var.set("渲染失败")
             self.log("✗ 渲染失败 (exit %s)" % rc)
 
     def stop_render(self):
         if getattr(self, "_long_running", False):
             self._long_cancel = True
+        sp = getattr(self, "_sr_proc", None)
+        if sp is not None:
+            self._sr_cancel = True
+            try:
+                sp.kill()
+            except Exception:
+                pass
+            self.log("已请求停止 2x 超分")
         p = self.render_proc
         if p is not None:
             try:
@@ -4534,6 +5273,8 @@ class App:
 
     # ---------- 杂项 ----------
     def check_env(self):
+        up = self.find_upscaler_exe()
+        self.log("2x 超分工具：" + (up if up else "未找到（可选安装 Real-ESRGAN ncnn 到 C:\\MinimaxH3\\tools\\realesrgan-ncnn-vulkan）"))
         def work():
             try:
                 r = subprocess.run([TELA, "doctor"], capture_output=True, timeout=120)
@@ -4545,7 +5286,7 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def on_close(self):
-        for p in (self.render_proc, self.serve_proc):
+        for p in (self.render_proc, self.serve_proc, getattr(self, "_sr_proc", None)):
             if p is not None:
                 try:
                     p.kill()

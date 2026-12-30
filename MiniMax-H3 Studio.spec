@@ -1,4 +1,4 @@
-﻿# -*- mode: python ; coding: utf-8 -*-
+# -*- mode: python ; coding: utf-8 -*-
 # Build from this directory:  pyinstaller --clean --noconfirm "MiniMax-H3 Studio.spec"
 a = Analysis(
     ['studio.py'],
@@ -7,6 +7,10 @@ a = Analysis(
     datas=[
         ('assets/banner_raw.png', 'assets'),
         ('assets/app.ico', 'assets'),
+        ('assets/art/art_banner.png', 'assets/art'),
+        ('assets/art/art_garden.png', 'assets/art'),
+        ('assets/art/art_meadow.png', 'assets/art'),
+        ('assets/art/art_city.png', 'assets/art'),
     ],
     hiddenimports=[],
     hookspath=[],

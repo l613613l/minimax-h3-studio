@@ -1,7 +1,7 @@
 ; MiniMax-H3 Studio Inno Setup installer script
 ; Build with: ISCC.exe MiniMaxH3Studio.iss
 #define MyAppName "MiniMax-H3 Studio"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "l613613l"
 #define MyAppURL "https://github.com/l613613l/minimax-h3-studio"
 #define MyAppExeName "MiniMax-H3 Studio.exe"
@@ -16,7 +16,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion=1.1.0.0
 VersionInfoDescription=MiniMax-H3 Studio Installer
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoProductName={#MyAppName}
@@ -55,6 +55,10 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\requirements.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\USAGE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\assets\banner_raw.png"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "..\assets\art\art_banner.png"; DestDir: "{app}\assets\art"; Flags: ignoreversion
+Source: "..\assets\art\art_garden.png"; DestDir: "{app}\assets\art"; Flags: ignoreversion
+Source: "..\assets\art\art_meadow.png"; DestDir: "{app}\assets\art"; Flags: ignoreversion
+Source: "..\assets\art\art_city.png"; DestDir: "{app}\assets\art"; Flags: ignoreversion
 Source: "..\assets\app.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\banner_prompt.txt"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\signing-thumbprint.txt"; DestDir: "{app}\assets"; Flags: ignoreversion
