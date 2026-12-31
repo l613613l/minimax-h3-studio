@@ -1,8 +1,8 @@
-MiniMax-H3 Studio 知识库（动作 / 神态 / 舞蹈 / 运镜 / 方向 / 人体结构 / 审美）
+﻿MiniMax-H3 Studio 知识库（动作 / 神态 / 舞蹈 / 运镜 / 方向 / 人体结构 / 审美 / 风格）
 ==================================================
 这里不是给模型重新训练权重，而是“提示词检索增强”：
 1. 你在主界面提示词里写动作或神态关键词，例如“抬手致意”“扶额叹气”“忧郁地独舞”；
-2. 生成时 compose_prompt() 会自动在 actions.json / expressions.json / dances.json / camera.json / directions.json / anatomy.json / aesthetics.json 里按 name/aliases 匹配，
+2. 生成时 compose_prompt() 会自动在 actions.json / expressions.json / dances.json / camera.json / directions.json / anatomy.json / aesthetics.json / styles.json 里按 name/aliases 匹配，
    把命中的 detail 细化描写追加到提示词里（提示词框里看不到，但真正提交给 H3 的 prompt 里有）；
    其中 aesthetics.json 的「通用审美通则」始终自动加载（无需写专业术语），其余审美条目按关键词最多追加 2 条，避免普通用户被术语和长提示词困扰；
 3. 只要命中了动作库或舞蹈库，Studio 还会自动追加 anatomy.json 的「全身动力链通则」（auto_with_actions=true），
@@ -19,6 +19,7 @@ MiniMax-H3 Studio 知识库（动作 / 神态 / 舞蹈 / 运镜 / 方向 / 人�
   directions.json    方向库（24 条：轴线、横移、走向/背向、视线匹配、构图站位、空间锚点、视差与遮挡、尺度参照、阴影一致等）
   anatomy.json       人体结构 / 动力学库（21 条），其中「全身动力链通则」带 auto_with_actions: true
   aesthetics.json    审美库（12 条；「通用审美通则」带 auto_always: true，始终自动加载；其余按人像/夜景/风景/建筑/古风/动漫/电影感/美食产品/动作舞蹈等关键词匹配，最多 2 条）
+  styles.json        风格库（12 条：2D日本动画/赛璐璐、3D动漫/皮克斯迪士尼、厚涂油画、写实电影、中国风水墨、赛博朋克、蒸汽朋克、吉卜力童话绘本、Q版游戏图标、时尚广告摄影、产品摄影、像素/复古游戏，按关键词追加到提示词）
   images/            知识库配图（anatomy_body_chain.png 为人体动力链速查图）
 
 场景方向自动推理（主界面「场景方向推理」复选框，默认开）：
@@ -36,3 +37,4 @@ MiniMax-H3 Studio 知识库（动作 / 神态 / 舞蹈 / 运镜 / 方向 / 人�
   - 短动作建议 2.3~3.0 秒，加长到 4.5 秒更容易看清全过程；
   - 想要更稳定：把镜头固定、全身入画、无剪辑、真实物理写清楚（默认 detail 已包含）。
   - 加人体结构文本能改善动作的连贯性与动力链描写，但不是模型微调：单张图/一段文字没法让 H3 真正“学会”人体，需要 LoRA 或姿态条件控制才能更稳。
+

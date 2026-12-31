@@ -1,17 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
-# Build from this directory:  pyinstaller --clean --noconfirm "MiniMax-H3 Studio.spec"
+
+
 a = Analysis(
-    ['studio.py'],
+    ['D:/Users/21251/Documents/deepseek-harness/default-workspace/tela-h3/studio/studio.py'],
     pathex=[],
     binaries=[],
-    datas=[
-        ('assets/banner_raw.png', 'assets'),
-        ('assets/app.ico', 'assets'),
-        ('assets/art/art_banner.png', 'assets/art'),
-        ('assets/art/art_garden.png', 'assets/art'),
-        ('assets/art/art_meadow.png', 'assets/art'),
-        ('assets/art/art_city.png', 'assets/art'),
-    ],
+    datas=[('D:/Users/21251/Documents/deepseek-harness/default-workspace/tela-h3/studio/assets/banner_raw.png', 'studio/assets'), ('D:/Users/21251/Documents/deepseek-harness/default-workspace/tela-h3/studio/assets/app.ico', 'studio/assets'), ('D:/Users/21251/Documents/deepseek-harness/default-workspace/tela-h3/studio/assets/art/art_banner.png', 'studio/assets/art'), ('D:/Users/21251/Documents/deepseek-harness/default-workspace/tela-h3/studio/assets/art/art_garden.png', 'studio/assets/art'), ('D:/Users/21251/Documents/deepseek-harness/default-workspace/tela-h3/studio/assets/art/art_meadow.png', 'studio/assets/art'), ('D:/Users/21251/Documents/deepseek-harness/default-workspace/tela-h3/studio/assets/art/art_city.png', 'studio/assets/art')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -41,5 +35,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['assets/app.ico'],
+    icon=['D:/Users/21251/Documents/deepseek-harness/default-workspace/tela-h3/studio/assets/app.ico'],
 )

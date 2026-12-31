@@ -1,7 +1,7 @@
-; MiniMax-H3 Studio Inno Setup installer script
+﻿; MiniMax-H3 Studio Inno Setup installer script
 ; Build with: ISCC.exe MiniMaxH3Studio.iss
 #define MyAppName "MiniMax-H3 Studio"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "l613613l"
 #define MyAppURL "https://github.com/l613613l/minimax-h3-studio"
 #define MyAppExeName "MiniMax-H3 Studio.exe"
@@ -16,7 +16,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-VersionInfoVersion=1.1.0.0
+VersionInfoVersion=1.2.0.0
 VersionInfoDescription=MiniMax-H3 Studio Installer
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoProductName={#MyAppName}
@@ -77,3 +77,4 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 ; 卸载时保留用户自行添加的角色包/知识库与 outputs 成片，不强制删除 library 或 outputs。
+

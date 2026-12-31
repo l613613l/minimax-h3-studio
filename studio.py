@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import wave
 import tkinter as tk
 import tkinter.font as tkfont
@@ -46,7 +47,121 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 OLLAMA_URL = "http://127.0.0.1:11434"
 VLM_MODELS = ["qwen2.5vl:3b", "qwen2.5vl:7b", "qwen2.5vl:32b", "llava:latest", "moondream"]
 
-SIZES = ["512x288", "640x360", "736x416", "864x480", "960x544"]
+# tela 的内容寻址缓存不会自动回收：Studio 在启动和每次开始生成前清理一次。
+# 规则：非 spill 缓存保留最近 N 天，并把总量压到上限以下；spill 分片只清理超过 N 小时未更新的文件。
+TELA_CACHE_MAX_MB = 400
+TELA_CACHE_MAX_AGE_DAYS = 7
+TELA_SPILL_MAX_AGE_HOURS = 24
+TELA_CACHE_SUBDIRS = ("prompts", "sheet", "sheets", "guide", "guides", "sound", "sounds")
+
+
+def cleanup_tela_cache(log=None):
+    """清理 tela 缓存（prompts/sheet/guide/sound 等 + 过期 spill 分片）。
+    返回 {"removed": 文件数, "freed_mb": 释放MB, "kept_mb": 清理后MB}。任何删除失败都跳过，不影响程序。"""
+    root = os.environ.get("TELA_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "tela")
+    if not os.path.isdir(root):
+        return {"removed": 0, "freed_mb": 0.0, "kept_mb": 0.0}
+    try:
+        max_mb = float(os.environ.get("TELA_CACHE_MAX_MB", TELA_CACHE_MAX_MB))
+    except Exception:
+        max_mb = float(TELA_CACHE_MAX_MB)
+    try:
+        max_days = float(os.environ.get("TELA_CACHE_MAX_AGE_DAYS", TELA_CACHE_MAX_AGE_DAYS))
+    except Exception:
+        max_days = float(TELA_CACHE_MAX_AGE_DAYS)
+    now = time.time()
+    cutoff_age = now - max(0.0, max_days) * 86400.0
+    removed = 0
+    freed = 0
+
+    def _rm(path):
+        nonlocal removed, freed
+        try:
+            sz = os.path.getsize(path)
+            os.remove(path)
+            removed += 1
+            freed += sz
+        except Exception:
+            pass
+
+    for sub in TELA_CACHE_SUBDIRS:
+        d = os.path.join(root, sub)
+        if not os.path.isdir(d):
+            continue
+        files = []
+        for dp, _dn, fn in os.walk(d):
+            for name in fn:
+                p = os.path.join(dp, name)
+                try:
+                    files.append((os.path.getmtime(p), os.path.getsize(p), p))
+                except Exception:
+                    pass
+        # 1) 超过保留天数的旧条目
+        remain = []
+        for mtime, size, p in files:
+            if mtime < cutoff_age:
+                _rm(p)
+            else:
+                remain.append((mtime, size, p))
+        # 2) 总量超过上限时按最久未使用（mtime）淘汰
+        limit = max(1.0, max_mb) * 1024.0 * 1024.0
+        total = sum(s for _m, s, _p in remain)
+        if total > limit:
+            remain.sort(key=lambda x: x[0])
+            for mtime, size, p in remain:
+                if total <= limit:
+                    break
+                _rm(p)
+                total -= size
+
+    # 3) spill：正常结束会自动清空；异常中断残留的分片只清理 24 小时前的文件
+    spill = os.path.join(root, "spill")
+    if os.path.isdir(spill):
+        spill_cut = now - max(1.0, float(TELA_SPILL_MAX_AGE_HOURS)) * 3600.0
+        for dp, _dn, fn in os.walk(spill, topdown=False):
+            for name in fn:
+                p = os.path.join(dp, name)
+                try:
+                    if os.path.getmtime(p) < spill_cut:
+                        _rm(p)
+                except Exception:
+                    pass
+            for name in _dn:
+                p = os.path.join(dp, name)
+                try:
+                    if os.path.isdir(p) and not os.listdir(p):
+                        os.rmdir(p)
+                except Exception:
+                    pass
+
+    kept = 0
+    for sub in ("prompts", "sheet", "sheets", "guide", "guides", "sound", "sounds"):
+        d = os.path.join(root, sub)
+        if os.path.isdir(d):
+            for dp, _dn, fn in os.walk(d):
+                for name in fn:
+                    try:
+                        kept += os.path.getsize(os.path.join(dp, name))
+                    except Exception:
+                        pass
+    res = {"removed": removed, "freed_mb": freed / 1048576.0, "kept_mb": kept / 1048576.0}
+    if log and removed:
+        try:
+            log("tela 缓存自动清理：删除 %d 个旧文件，释放 %.1f MB（保留最近 %.0f 天，上限 %.0f MB）" %
+                (removed, res["freed_mb"], max_days, max_mb))
+        except Exception:
+            pass
+    return res
+
+# tela 要求输出宽高均为 32 的正整数倍；以下均为合法尺寸。
+# 前 12 个为横屏（含 2048x1152 / 2048x1088 / 2560x1440 的 2K 档），
+# 其后为竖屏与方形；2K/高分辨率在 8GB 显存下建议仅用于单帧图片（视频会非常慢，可能显存不足）。
+SIZES = [
+    "512x288", "640x352", "736x416", "864x480", "960x544", "1024x576",
+    "1280x736", "1600x896", "1920x1088", "2048x1088", "2048x1152", "2560x1440",
+    "576x1024", "736x1280", "896x1600", "1088x1920", "1152x2048", "1440x2560",
+    "1024x1024", "1536x1536",
+]
 # MiniMax-H3 输出帧率 24fps，合法帧数只有 17k+5 档位
 DURATIONS = [
     ("0.9 秒", "22"),
@@ -153,7 +268,7 @@ KB_DIR = os.path.join(LIB_DIR, "knowledge")
 KB_IMAGES = os.path.join(KB_DIR, "images")
 KB_CATS = [("动作库", "actions"), ("神态库", "expressions"), ("舞蹈库", "dances"),
            ("运镜库", "camera"), ("方向库", "directions"), ("人体结构", "anatomy"),
-           ("审美库", "aesthetics")]
+           ("审美库", "aesthetics"), ("风格库", "styles")]
 
 
 def kb_load(cat):
@@ -1074,6 +1189,7 @@ class App:
         self.root.after(80, self._apply_scale)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.log("MiniMax-H3 Studio 就绪。8GB 显存下首次渲染约 2 分钟，属正常。")
+        self.root.after(500, self._auto_clean_tela_cache)
 
     # ---------- 字体 / 样式 ----------
     def _make_fonts(self):
@@ -1236,7 +1352,7 @@ class App:
         self.mode_cb.bind("<<ComboboxSelected>>", self.on_mode_change)
         label(r, "尺寸").pack(side="left")
         self.size_var = tk.StringVar(value="736x416")
-        self._combo(r, self.size_var, SIZES, 9).pack(side="left", padx=(int(6 * ds), int(14 * ds)))
+        self._combo(r, self.size_var, SIZES, 12).pack(side="left", padx=(int(6 * ds), int(14 * ds)))
         label(r, "时长").pack(side="left")
         self.frames_var = tk.StringVar(value="3.0 秒")
         self.frames_cb = self._combo(r, self.frames_var, DUR_LABELS, 8)
@@ -1282,7 +1398,7 @@ class App:
         self.hidden_label.pack(side="left", padx=(int(10 * ds), 0))
         self.kb_label = tk.Label(cin, anchor="w", justify="left", font=self._font("small"), bg=CARD, fg=MUTED,
                                  wraplength=int(620 * ds),
-                                 text="知识库：输入“后空翻”“大笑”“忧郁地独舞”等关键词会自动匹配动作/神态/舞蹈/运镜/方向库，动作类会自动带上人体动力链与舞蹈连贯性通则；审美库自动加载通用审美，无需写专业术语（细节不占提示词框）")
+                                 text="知识库：输入“后空翻”“大笑”“忧郁地独舞”“2D动漫”“水墨”等关键词会自动匹配动作/神态/舞蹈/运镜/方向/风格库，动作类会自动带上人体动力链与舞蹈连贯性通则；审美库自动加载通用审美，无需写专业术语（细节不占提示词框）")
         self.kb_label.pack(fill="x", pady=(int(6 * ds), 0))
 
         c2, cin2 = card(tab_char, "图片素材", "首帧（图生视频）/ 尾帧（可选）/ 参考图（可多选）")
@@ -1374,8 +1490,27 @@ class App:
 
         r = row(lin2, pady=(int(8 * ds), 0))
         self.upscale_2x_var = tk.BooleanVar(value=False)
-        chk(r, "2x 超分（视频完成后自动）", self.upscale_2x_var).pack(side="left")
-        label(r, "Real-ESRGAN 2x，保留原音轨，自动另存 *_2x.mp4").pack(side="left", padx=(int(12 * ds), 0))
+        chk(r, "2x 超分（完成后自动）", self.upscale_2x_var).pack(side="left")
+        label(r, "Real-ESRGAN 2x：图片→*_2x.png，视频→*_2x.mp4，保留原文件").pack(side="left", padx=(int(12 * ds), 0))
+
+        l3, lin3 = card(tab_long, "LoRA（可选）", "加载 .safetensors 微调权重，不选则使用预设自带 LoRA")
+        l3.pack(fill="x", pady=(0, int(8 * ds)))
+        r = row(lin3)
+        label(r, "LoRA 文件").pack(side="left")
+        self.lora_path_var = tk.StringVar(value="")
+        entry(r, self.lora_path_var).pack(side="left", fill="x", expand=True, padx=(int(6 * ds), int(6 * ds)))
+        self._btn(r, "选择…", self.browse_lora).pack(side="left")
+        self._btn(r, "清除", self.clear_lora).pack(side="left", padx=(int(6 * ds), 0))
+        self._btn(r, "打开 LoRA 目录", self.open_lora_dir).pack(side="left", padx=(int(6 * ds), 0))
+
+        r = row(lin3, pady=(int(6 * ds), 0))
+        label(r, "强度").pack(side="left")
+        self.lora_strength_var = tk.StringVar(value="1.0")
+        entry(r, self.lora_strength_var, width=6).pack(side="left", padx=(int(6 * ds), int(14 * ds)))
+        label(r, "模式").pack(side="left")
+        self.lora_mode_var = tk.StringVar(value="fold")
+        self._combo(r, self.lora_mode_var, ["fold", "branch", "ref"], 8).pack(side="left", padx=(int(6 * ds), int(12 * ds)))
+        muted(r, "常用强度 0.5~1.0；fold 加载更快，若权重不兼容可换 branch/ref").pack(side="left")
 
         # ---------- ④ 工具 ----------
         t1, tin = card(tab_tools, "输出与媒体工具", "生成之外的常用操作")
@@ -1630,6 +1765,15 @@ class App:
     def _ui_log(self, msg):
         self.root.after(0, self.log, msg)
 
+    def _auto_clean_tela_cache(self):
+        """后台清理 tela 缓存，不阻塞界面。"""
+        def _work():
+            try:
+                cleanup_tela_cache(log=lambda m: self.root.after(0, self.log, m))
+            except Exception:
+                pass
+        threading.Thread(target=_work, daemon=True).start()
+
     def _missing_models(self):
         missing = []
         for name, rel, size in MODEL_NEEDS:
@@ -1714,6 +1858,26 @@ class App:
     def clear_refs(self):
         self.ref_imgs = []
         self.refs_var.set("")
+
+    def browse_lora(self):
+        lora_dir = os.path.join(MODELS, "loras")
+        p = filedialog.askopenfilename(
+            title="选择 LoRA 文件（.safetensors）",
+            initialdir=lora_dir if os.path.isdir(lora_dir) else MODELS,
+            filetypes=[("LoRA / safetensors", "*.safetensors"), ("所有文件", "*.*")])
+        if p:
+            self.lora_path_var.set(p)
+
+    def clear_lora(self):
+        self.lora_path_var.set("")
+
+    def open_lora_dir(self):
+        lora_dir = os.path.join(MODELS, "loras")
+        try:
+            os.makedirs(lora_dir, exist_ok=True)
+            os.startfile(lora_dir)
+        except Exception as e:
+            self.log("打开 LoRA 目录失败：%s" % e)
 
     def browse_voice(self):
         p = filedialog.askopenfilename(
@@ -2407,7 +2571,7 @@ class App:
         self._kb_last_hits = list(hits or [])
         try:
             if not hits:
-                self.kb_label.config(text="知识库：未命中（提示词里写“后空翻”“大笑”“忧郁地独舞”等会自动匹配动作/神态/舞蹈/运镜/方向库；审美库始终自动加载）")
+                self.kb_label.config(text="知识库：未命中（提示词里写“后空翻”“大笑”“忧郁地独舞”“2D动漫”“水墨”等会自动匹配动作/神态/舞蹈/运镜/方向/风格库；审美库始终自动加载）")
                 return
             names = []
             for _cat, it, _m in hits:
@@ -3077,7 +3241,7 @@ class App:
         return None
 
     def find_upscaler_exe(self):
-        """Real-ESRGAN ncnn Vulkan（视频 2x 超分）。可设 TELA_REALESRGAN 指定 exe。"""
+        """Real-ESRGAN ncnn Vulkan（图片/视频 2x 超分）。可设 TELA_REALESRGAN 指定 exe。"""
         cands = []
         env = (os.environ.get("TELA_REALESRGAN") or "").strip()
         if env:
@@ -3571,7 +3735,7 @@ class App:
         ds = self.ds
         win = tk.Toplevel(self.root)
         self._kb_win = win
-        win.title("知识库 · 动作库 / 神态库 / 舞蹈库 / 运镜库 / 方向库 / 人体结构")
+        win.title("知识库 · 动作库 / 神态库 / 舞蹈库 / 运镜库 / 方向库 / 风格库 / 人体结构")
         win.configure(bg=BG)
         win.geometry("%dx%d" % (int(1100 * ds), int(720 * ds)))
         win.minsize(int(880 * ds), int(560 * ds))
@@ -3834,10 +3998,10 @@ class App:
         b_new.configure(command=new_item)
         load_cat()
         win.protocol("WM_DELETE_WINDOW", lambda: (setattr(self, "_kb_win", None), win.destroy()))
-        self.log("知识库：%d 条动作、%d 条神态、%d 条舞蹈、%d 条运镜、%d 条方向、%d 条人体结构、%d 条审美（审美库自动加载）" %
+        self.log("知识库：%d 条动作、%d 条神态、%d 条舞蹈、%d 条运镜、%d 条方向、%d 条人体结构、%d 条审美、%d 条风格（审美库自动加载）" %
                  (len(kb_load("actions")), len(kb_load("expressions")), len(kb_load("dances")),
                   len(kb_load("camera")), len(kb_load("directions")), len(kb_load("anatomy")),
-                  len(kb_load("aesthetics"))))
+                  len(kb_load("aesthetics")), len(kb_load("styles"))))
 
     def open_library(self):
         win = getattr(self, "_lib_win", None)
@@ -4210,6 +4374,17 @@ class App:
             "--quant", "dit=int8", "--quant", "text=int8", "--quant", "vae-video-dec=int8",
             "--size", size, "--frames", str(frames_val), "--audio", audio_arg, "--seed", seed,
         ]
+        if getattr(self, "lora_path_var", None) is not None:
+            lora_p = self.lora_path_var.get().strip()
+            if lora_p:
+                try:
+                    lora_s = float((getattr(self, "lora_strength_var", None).get() if getattr(self, "lora_strength_var", None) is not None else "1.0") or "1.0")
+                except Exception:
+                    lora_s = 1.0
+                lora_mode = ((self.lora_mode_var.get() if getattr(self, "lora_mode_var", None) is not None else "fold") or "fold").strip()
+                if lora_mode not in ("fold", "branch", "ref"):
+                    lora_mode = "fold"
+                cmd += ["--lora", "%s:%g:%s" % (lora_p, lora_s, lora_mode)]
         if prof["budget"] != "auto":
             cmd += ["--vram-budget", prof["budget"]]
         if prof["low"]:
@@ -4251,6 +4426,7 @@ class App:
     def start_render(self):
         if self.render_proc is not None or getattr(self, "_long_running", False):
             return
+        self._auto_clean_tela_cache()
         if not os.path.exists(TELA):
             messagebox.showerror("缺少 tela", "未找到 %s" % TELA)
             return
@@ -4282,12 +4458,50 @@ class App:
         except ValueError:
             messagebox.showwarning("种子", "种子必须是整数（-1 表示随机）")
             return
+        # LoRA：留空则沿用预设自带加速 LoRA；填写后通过 --lora 追加/覆盖
+        if getattr(self, "lora_path_var", None) is not None:
+            lora_p = self.lora_path_var.get().strip()
+            if lora_p:
+                if not os.path.exists(lora_p):
+                    alt_p = os.path.join(MODELS, "loras", lora_p)
+                    if os.path.exists(alt_p):
+                        lora_p = alt_p
+                        self.lora_path_var.set(lora_p)
+                    else:
+                        messagebox.showerror(
+                            "LoRA 文件不存在",
+                            "找不到 LoRA 文件：\n%s\n\n请重新选择 .safetensors 文件。" % lora_p)
+                        return
+                try:
+                    lora_s = float((self.lora_strength_var.get() or "1.0").strip())
+                    if not math.isfinite(lora_s) or abs(lora_s) > 4.0:
+                        raise ValueError
+                except Exception:
+                    messagebox.showwarning("LoRA 强度", "LoRA 强度必须是 -4.0 到 4.0 之间的数字（常用 0.5~1.0）")
+                    return
+                lora_mode = (self.lora_mode_var.get() or "fold").strip()
+                if lora_mode not in ("fold", "branch", "ref"):
+                    messagebox.showwarning("LoRA 模式", "LoRA 加载模式必须是 fold、branch 或 ref")
+                    return
+                self.log("LoRA：%s  强度=%g  模式=%s" % (os.path.basename(lora_p), lora_s, lora_mode))
         size = self.size_var.get()
         is_image = self.mode_var.get().startswith("图片")
         if is_image:
             frames, audio, ext = "1", "none", "png"
         else:
             frames, audio, ext = self._frames_from_ui(), self.audio_var.get(), "mp4"
+            try:
+                _sw, _sh = [int(x) for x in size.lower().split("x", 1)]
+                if _sw * _sh > 1600000:
+                    if not messagebox.askyesno(
+                            "高分辨率视频",
+                            "当前视频尺寸 %s 超过约 1.6MP。\n"
+                            "在 8GB 显存下高分辨率视频通常会非常慢，甚至可能出现显存/内存不足。\n\n"
+                            "建议：高分辨率（2K）仅用于「图片 (.png)」模式；视频可回到 736x416~1024x576。\n\n"
+                            "仍要继续生成视频吗？" % size, parent=self.root):
+                        return
+            except Exception:
+                pass
         first_frame = self.first_frame_var.get().strip()
         last_frame = self.last_frame_var.get().strip()
         voices = self._active_voices()
@@ -5003,33 +5217,80 @@ class App:
     def _maybe_start_upscale(self, out):
         if not getattr(self, "upscale_2x_var", None) or not self.upscale_2x_var.get():
             return False
-        try:
-            if self.mode_var.get().startswith("图片"):
-                self.log("2x超分：图片模式不启用（仅视频）")
-                return False
-        except Exception:
-            pass
-        if not str(out).lower().endswith((".mp4", ".mov", ".mkv", ".webm")):
+        low = str(out).lower()
+        is_img = low.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp"))
+        is_vid = low.endswith((".mp4", ".mov", ".mkv", ".webm"))
+        if not is_img and not is_vid:
             return False
         if not self.find_upscaler_exe():
-            self.log("2x超分：未找到 Real-ESRGAN ncnn 工具（C:\\MinimaxH3\\tools\\realesrgan-ncnn-vulkan），已跳过，保留原视频")
+            self.log("2x超分：未找到 Real-ESRGAN ncnn 工具（C:\\MinimaxH3\\tools\\realesrgan-ncnn-vulkan），已跳过，保留原文件")
             return False
         self._sr_cancel = False
         self._sr_proc = None
         self.status_var.set("2x 超分中…")
         self.btn_gen.configure(state="disabled")
         self.btn_stop.configure(state="normal")
-        self.log("2x超分：视频生成完成，开始 Real-ESRGAN 2x 超分（animevideov3，自动另存 *_2x.mp4）…")
+        if is_img:
+            self.log("2x超分：图片生成完成，开始 Real-ESRGAN 2x 超分（animevideov3，自动另存 *_2x.png）…")
+        else:
+            self.log("2x超分：视频生成完成，开始 Real-ESRGAN 2x 超分（animevideov3，自动另存 *_2x.mp4）…")
         threading.Thread(target=self._run_sr_worker, args=(out,), daemon=True).start()
         return True
 
     def _run_sr_worker(self, src):
         sr_out, err = None, None
         try:
-            sr_out = self._upscale_video_2x(src)
+            if str(src).lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
+                sr_out = self._upscale_image_2x(src)
+            else:
+                sr_out = self._upscale_video_2x(src)
         except Exception as e:
             err = str(e)
         self.root.after(0, lambda: self._sr_done(src, sr_out, err))
+
+    def _upscale_image_2x(self, src):
+        """单张图片 Real-ESRGAN 2x 超分，输出同名 *_2x.png。"""
+        exe = self.find_upscaler_exe()
+        if not exe:
+            raise RuntimeError("未找到 Real-ESRGAN ncnn 超分工具")
+        if not os.path.exists(src) or os.path.getsize(src) == 0:
+            raise RuntimeError("原图不存在或为空")
+        tmp = tempfile.mkdtemp(prefix="tela_sr2x_img_")
+        tmp_out = os.path.join(tmp, "out.png")
+        try:
+            self._ui_log("  2x超分：图片 Real-ESRGAN 处理中（animevideov3）…")
+            cmd = [exe, "-i", src, "-o", tmp_out, "-s", "2",
+                   "-n", "realesr-animevideov3", "-m", os.path.join(os.path.dirname(exe), "models")]
+            self._sr_proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=CREATE_NO_WINDOW)
+            tail_lines = []
+            try:
+                for line in self._sr_proc.stdout:
+                    tail_lines.append(line.rstrip())
+                    if len(tail_lines) > 20:
+                        tail_lines = tail_lines[-20:]
+                    if self._sr_cancel:
+                        try:
+                            self._sr_proc.kill()
+                        except Exception:
+                            pass
+                        break
+            finally:
+                rc = self._sr_proc.wait()
+            self._sr_proc = None
+            if self._sr_cancel:
+                raise RuntimeError("已停止 2x 超分")
+            if rc != 0 or not os.path.exists(tmp_out) or os.path.getsize(tmp_out) == 0:
+                raise RuntimeError("Real-ESRGAN 图片超分失败：" + " | ".join(tail_lines)[-400:])
+            base, _ = os.path.splitext(src)
+            dst = base + "_2x.png"
+            shutil.copyfile(tmp_out, dst)
+            return dst
+        finally:
+            self._sr_proc = None
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def _upscale_video_2x(self, src):
         ff = self.find_ffmpeg_exe()
@@ -5169,10 +5430,10 @@ class App:
             return
         if cancelled:
             self.status_var.set("已停止")
-            self.log("已停止 2x 超分，保留原视频：%s" % orig)
+            self.log("已停止 2x 超分，保留原文件：%s" % orig)
             return
         self.status_var.set("完成（超分失败）")
-        self.log("✗ 2x 超分失败：%s；保留原视频：%s" % (err or "未知错误", orig))
+        self.log("✗ 2x 超分失败：%s；保留原文件：%s" % (err or "未知错误", orig))
         if self.open_after_var.get():
             try:
                 os.startfile(orig)
